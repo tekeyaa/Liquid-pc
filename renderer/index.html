@@ -280,19 +280,15 @@
         </section>
 
         <section class="set-sec" data-t="video">
-          <h4>Liquid RTX</h4>
+          <h4>Anime4K</h4>
           <div class="set-card">
             <div class="set-row col">
-              <div class="set-t"><b>Улучшение видео</b><small>Нейросеть на видеокарте убирает следы сжатия и увеличивает ролик до разрешения экрана — как RTX Video у Nvidia. Включается и кнопкой на самом видео.</small></div>
+              <div class="set-t"><b>Улучшение видео</b><small>Anime4K CNN ×2 S обрабатывает кадры на видеокарте. Лучше всего подходит для анимации. Если видеокарта не успевает, в режиме «Авто» включается обычное масштабирование FSR.</small></div>
               <div class="seg2" id="srLevel">
                 <button data-v="off">Выкл</button>
                 <button data-v="mid">Чисто</button>
                 <button data-v="max">Чётко</button>
               </div>
-            </div>
-            <div class="set-row col">
-              <div class="set-t"><b>Подобрать под видеокарту</b><small id="srBenchRes">Замер скорости Liquid RTX 2 на твоей видеокарте: браузер попробует несколько способов счёта и оставит самый быстрый. 1–3 минуты</small></div>
-              <button id="srBench" class="btn ghost sm">Замерить</button>
             </div>
             <label class="set-row"><div class="set-t"><b>Без полос на градиентах</b><small>Небо и тёмные сцены — плавно, без «ступенек»</small></div><input type="checkbox" id="srDeband" class="switch" /></label>
             <label class="set-row"><div class="set-t"><b>HDR-цвет</b><small>Ярче краски, глубже тени</small></div><input type="checkbox" id="srHdr" class="switch" /></label>
@@ -300,50 +296,12 @@
 
           <h4>Плеер</h4>
           <div class="set-card">
-            <label class="set-row"><div class="set-t"><b>Liquid Player на весь экран</b><small>Свой плеер с Liquid RTX вместо полноэкранного плеера сайта</small></div><input type="checkbox" id="lpAuto" class="switch" /></label>
+            <label class="set-row"><div class="set-t"><b>Liquid Player на весь экран</b><small>Свой плеер с Anime4K вместо полноэкранного плеера сайта</small></div><input type="checkbox" id="lpAuto" class="switch" /></label>
             <label class="set-row"><div class="set-t"><b>60 кадров</b><small>Дорисовывать промежуточные кадры у видео 24/25/30 кадров. У 50/60 кадров ничего не дорисовывается</small></div><input type="checkbox" id="lpSmooth" class="switch" /></label>
             <label class="set-row"><div class="set-t"><b>Панель на видео</b><small>Скорость, громкость и картинка — при наведении на видео</small></div><input type="checkbox" id="vidBar" class="switch" /></label>
             <div class="set-row keys-line"><kbd>Shift</kbd>+колесо — скорость <kbd>Alt</kbd>+колесо — громкость <kbd>Alt+P</kbd> картинка в картинке <kbd>Alt+Enter</kbd> Liquid Player</div>
           </div>
 
-          <h4>Своя нейросеть</h4>
-          <div class="set-card">
-            <div class="set-row">
-              <div class="set-t"><b id="rtxMine">Своя сеть ещё не обучена</b><small id="rtxTrainStat"></small></div>
-            </div>
-            <div class="set-row tools">
-              <select id="rtxTrainHours" class="glass-select" title="Сколько учить"><option value="0">~40 минут</option><option value="3">3 часа</option><option value="6">6 часов</option><option value="12">12 часов</option></select>
-              <button id="rtxTrainGo" class="btn primary sm">Обучить</button>
-              <button id="rtxTrainStop" class="btn ghost sm" hidden>Остановить</button>
-              <button id="rtxGanGo" class="btn ghost sm" title="Дообучить сеть дорисовывать мелкие детали (трава, кожа, ткань): сеть-судья учит её не замыливать">Обучить дорисовку</button>
-            </div>
-            <div class="set-row col" id="rtxGanBox" hidden>
-              <div class="set-t"><b>Дорисовка деталей: <span id="srGanV">50 %</span></b><small>0 % — только точность, как обычно. 100 % — как обучена. Больше 100 % — сильнее, чем обучена (экспериментально): если появились выдуманные узоры — убавь</small></div>
-              <input type="range" id="srGan" min="0" max="200" step="10" />
-            </div>
-            <label class="set-row" id="srTwoBox" hidden><div class="set-t"><b>Сеть на два кадра</b><small>Liquid RTX 2 смотрит и на прошлый кадр: меньше мерцания и шума на неподвижном. Выключи, чтобы сравнить с сетью на один кадр</small></div><input type="checkbox" id="srTwo" class="switch" /></label>
-            <label class="set-row"><div class="set-t"><b>Учить автоматически</b><small>Когда место под данные заполнится и видео не играет</small></div><input type="checkbox" id="rtxAutoTrain" class="switch" /></label>
-          </div>
-          <div class="set-card">
-            <label class="set-row"><div class="set-t"><b>Сбор данных с YouTube</b><small>Ролики с 4K и 8K, которые ты смотришь, сами попадают в очередь; кадры нарезаются в фоне без звука</small></div><input type="checkbox" id="rtxLearn" class="switch" /></label>
-            <div id="rtxLearnBox" hidden>
-              <div class="set-row col">
-                <div class="set-t"><small id="rtxLearnStat"></small></div>
-                <div class="meter" id="rtxMeter"><i></i></div>
-              </div>
-              <label class="set-row"><div class="set-t"><b>Собирать и во время просмотра</b><small>Пока ты смотришь видео, в фоне нарезается другое. Выключи, если интернет слабый и твоё видео начинает подтормаживать</small></div><input type="checkbox" id="rtxLearnWatch" class="switch" /></label>
-              <div class="set-row tools">
-                <span class="muted sm">Место под данные</span>
-                <select id="rtxLearnGb" class="glass-select"><option value="0.5">0,5 ГБ</option><option value="1">1 ГБ</option><option value="2">2 ГБ</option><option value="5">5 ГБ</option><option value="10">10 ГБ</option></select>
-                <button id="rtxLearnOpen" class="btn ghost sm" title="Папка с собранными кадрами">Папка</button>
-              </div>
-              <details class="set-row more">
-                <summary>Добавить ролики или плейлист</summary>
-                <div class="field"><textarea id="rtxLinks" rows="3" spellcheck="false" placeholder="Ссылки YouTube или ссылка на плейлист, по одной в строке"></textarea></div>
-                <button id="rtxLinksAdd" class="btn ghost sm">В очередь</button>
-              </details>
-            </div>
-          </div>
         </section>
 
         <section class="set-sec" data-t="claude">

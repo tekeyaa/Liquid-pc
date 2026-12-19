@@ -1,7 +1,7 @@
 {
   "name": "liquid-browser",
   "productName": "Liquid",
-  "version": "1.38.1-beta",
+  "version": "1.39.0-beta",
   "description": "Минималистичный браузер в стиле liquid glass с VPN и Claude",
   "main": "main.js",
   "scripts": {
@@ -21,11 +21,6 @@
       "preload.js",
       "webview-preload.js",
       "main/**/*",
-      "tools/rtx/gpu/train_gpu.py",
-      "tools/rtx/gpu/rtxfmt.py",
-      "tools/rtx/gpu/rtx2.py",
-      "tools/rtx/gpu/rtx2_torch.py",
-      "tools/rtx/gpu/check_rtx2.py",
       "vpn.js",
       "renderer/**/*"
     ],

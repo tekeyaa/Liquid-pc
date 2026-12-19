@@ -170,12 +170,10 @@
       toast(`Супер-чёткость выключена: ${why}. Показываю обычное видео.`, true);
       return;
     }
-    if (m.type === 'srPref') { window.saveSrPref({ superRes: m.level, srHdr: !!m.hdr, ...(m.content ? { srContent: m.content } : {}) }); return; }
+    if (m.type === 'srPref') { window.saveSrPref({ superRes: m.level, srHdr: !!m.hdr }); return; }
     if (m.type === 'lpPref') { window.saveSrPref(m.net ? { srNet: m.net } : m.smooth != null ? { lpSmooth: !!m.smooth } : { lpAuto: !!m.auto }); return; }
     if (m.type === 'lpOpen') return;
     if (m.type === 'videoPrefs') { const h = hostOf(tab.url); if (vidPrefs[h]) { vidPrefs[h] = m.speed; lsSet('liquid.videoSpeed', vidPrefs); } return; }
-    if (m.type === 'benchRes') { const el = document.getElementById('srBenchRes'); if (el) el.textContent = m.text; const b = document.getElementById('srBench'); if (b) b.disabled = false;
-      if (m.maxG) window.saveSrPref({ srMaxG: m.maxG, srPreG: m.preG || 0 }); toast(m.maxG ? 'Замер готов — лучший способ уже включён' : m.text); return; }
     if (m.type === 'videoErr') { toast('Видео: ' + m.error, true); return; }
     if (m.type === 'rtxMsg') { toast(m.text, !!m.error); return; }
     if (m.type === 'frame') {
@@ -222,7 +220,7 @@
   };
 
   // ---- видео: Супер-чёткость и панель на видео ----
-  function videoPrefsMsg() { return { type: 'video', op: 'prefs', sr: settings.superRes || 'off', srHdr: !!settings.srHdr, bar: settings.vidBar !== false, lpAuto: settings.lpAuto !== false, lpSmooth: settings.lpSmooth !== false, srNet: settings.srNet || 'auto', gan: settings.srGan ?? 50, maxG: settings.srMaxG || 8, preG: settings.srPreG || 0, learn: !!settings.rtxLearn, deband: settings.srDeband !== false, two: settings.srTwo !== false }; }
+  function videoPrefsMsg() { return { type: 'video', op: 'prefs', sr: settings.superRes || 'off', srHdr: !!settings.srHdr, bar: settings.vidBar !== false, lpAuto: settings.lpAuto !== false, lpSmooth: settings.lpSmooth !== false, srNet: settings.srNet || 'auto', deband: settings.srDeband !== false }; }
   function pushVideoPrefs() { for (const t of tabs) if (t.wv && /^https?:/.test(t.url)) { try { t.wv.send('liquid', videoPrefsMsg()); } catch {} } }
   function renderSr() {
     $('#srLevel').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === (settings.superRes || 'off')));
@@ -231,64 +229,11 @@
     $('#lpAuto').checked = settings.lpAuto !== false;
     $('#lpSmooth').checked = settings.lpSmooth !== false;
     $('#srDeband').checked = settings.srDeband !== false;
-    $('#srTwo').checked = settings.srTwo !== false;
-    $('#rtxLearn').checked = !!settings.rtxLearn; $('#rtxLearnBox').hidden = !settings.rtxLearn;
-    $('#rtxLearnGb').value = String(settings.rtxLearnGb || 1);
-    $('#rtxLearnWatch').checked = settings.rtxLearnWatch !== false;
-    { const v = settings.srGan ?? 50; $('#srGan').value = v; $('#srGanV').textContent = v + ' %'; }
-    $('#rtxTrainHours').value = String(settings.rtxTrainHours || 0);
-    $('#rtxAutoTrain').checked = !!settings.rtxAutoTrain;
-    learnStat();
   }
-  // режим обучения Liquid RTX: очередь роликов и сколько уже собрано
-  const mb = (b) => (b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1).replace('.', ',') + ' ГБ' : Math.round(b / 2 ** 20) + ' МБ');
-  async function learnStat() {
-    if (!L.rtxLearn) return;
-    if (settings.rtxLearn) {
-      const s = await L.rtxLearn.status().catch(() => null);
-      if (s) {
-        const full = s.bytes >= s.budget;
-        $('#rtxLearnStat').textContent = `Собрано ${mb(s.bytes)} из ${mb(s.budget)} · роликов ${s.done}, в очереди ${s.queued}` + (s.skipped ? `, пропущено ${s.skipped}` : '') +
-          (s.busy ? ` · сейчас: ${s.cur}` : s.wait ? ` · ${s.wait}` : '') + (s.last ? ` · прошлый ролик за ${Math.max(1, Math.round(s.last / 1000))} с` : '');
-        $('#rtxMeter i').style.width = Math.min(100, (s.bytes / s.budget) * 100).toFixed(1) + '%';
-        $('#rtxMeter').classList.toggle('full', full);
-      }
-    }
-    const t = await L.rtxLearn.trainState().catch(() => null); if (!t) return;
-    $('#rtxTrainGo').hidden = t.running; $('#rtxTrainStop').hidden = !t.running; $('#rtxTrainHours').disabled = t.running; $('#rtxGanGo').hidden = t.running;
-    $('#rtxGanBox').hidden = !t.gan; $('#srTwoBox').hidden = !t.two;
-    const day = (x) => new Date(x).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
-    $('#rtxMine').textContent = t.mine ? `Твоя сеть обучена${t.mine.at ? ' ' + day(t.mine.at) : ''}${t.mine.vsPro > 0 ? ` · точнее Pro на ${t.mine.vsPro.toFixed(2).replace('.', ',')} дБ` : ''}${t.two ? (settings.srTwo !== false ? ' · работает на два кадра' : ' · на два кадра выключена') : ''}` : 'Своя сеть ещё не обучена';
-    $('#rtxTrainStat').textContent = t.msg || (t.mine ? 'Можно доучить — станет ещё точнее.' : t.ready ? 'Пока работает встроенная. Учится на собранных роликах; лучше ставить на 6–12 часов.'
-      : 'Пока работает встроенная. Нужна видеокарта NVIDIA; в первый раз браузер сам скачает Python и PyTorch (~3 ГБ).');
-  }
-  // по видимой строке «Своя сеть», а не по кнопке «Обучить»: во время обучения кнопка скрыта, и статус замирал
-  setInterval(() => { if ($('#rtxMine') && $('#rtxMine').offsetParent) learnStat(); }, 2000);
-  $('#rtxLearn').onchange = async (e) => { settings = await L.settings.set({ rtxLearn: e.target.checked }); renderSr(); pushVideoPrefs(); };
-  $('#rtxLearnWatch').onchange = async (e) => { settings = await L.settings.set({ rtxLearnWatch: e.target.checked }); renderSr(); };
-  $('#rtxLearnGb').onchange = async (e) => { settings = await L.settings.set({ rtxLearnGb: Number(e.target.value) }); renderSr(); };
-  $('#rtxLinksAdd').onclick = async () => { const txt = $('#rtxLinks').value; if (/[?&]list=/.test(txt) && window.toast) window.toast('Разворачиваю плейлист…');
-    const n = await L.rtxLearn.add(txt); $('#rtxLinks').value = ''; learnStat();
-    if (window.toast) window.toast(n ? `В очередь: ${n}` : /[?&]list=/.test(txt) ? 'Плейлист не развернулся. Открой его на YouTube, нажми правой кнопкой по странице → «Liquid RTX: ролики этой страницы — в сбор данных»' : 'Новых ссылок YouTube не нашлось'); };
-  $('#rtxLearnOpen').onclick = () => L.rtxLearn.open();
-  $('#srBench').onclick = () => {
-    if (!active || !active.wv) { toast('Открой любую вкладку с сайтом — замер идёт в ней', true); return; }
-    $('#srBench').disabled = true; $('#srBenchRes').textContent = 'Замеряю — 1–3 минуты, видеокарта будет загружена…';
-    try { active.wv.send('liquid', { type: 'video', op: 'bench' }); } catch { $('#srBench').disabled = false; }
-  };
-  $('#rtxGanGo').onclick = async () => { await L.rtxLearn.train('gan', Number($('#rtxTrainHours').value)); learnStat(); };
-  const ganV = () => { const v = settings.srGan ?? 50; $('#srGan').value = v; $('#srGanV').textContent = v + ' %'; };
-  $('#srGan').oninput = (e) => { $('#srGanV').textContent = e.target.value + ' %'; };
-  $('#srGan').onchange = async (e) => { settings = await L.settings.set({ srGan: Number(e.target.value) }); ganV(); pushVideoPrefs(); };
-  $('#rtxTrainGo').onclick = async () => { await L.rtxLearn.train('auto', Number($('#rtxTrainHours').value)); learnStat(); };
-  $('#rtxTrainHours').onchange = async (e) => { settings = await L.settings.set({ rtxTrainHours: Number(e.target.value) }); };
-  $('#rtxAutoTrain').onchange = async (e) => { settings = await L.settings.set({ rtxAutoTrain: e.target.checked }); };
-  $('#rtxTrainStop').onclick = async () => { await L.rtxLearn.trainStop(); setTimeout(learnStat, 800); };
   $('#srLevel').addEventListener('click', async (e) => { const b = e.target.closest('button'); if (!b) return; settings = await L.settings.set({ superRes: b.dataset.v }); renderSr(); pushVideoPrefs(); });
   $('#srHdr').onchange = async (e) => { settings = await L.settings.set({ srHdr: e.target.checked }); pushVideoPrefs(); };
   $('#vidBar').onchange = async (e) => { settings = await L.settings.set({ vidBar: e.target.checked }); pushVideoPrefs(); };
   $('#srDeband').onchange = async (e) => { settings = await L.settings.set({ srDeband: e.target.checked }); pushVideoPrefs(); };
-  $('#srTwo').onchange = async (e) => { settings = await L.settings.set({ srTwo: e.target.checked }); pushVideoPrefs(); learnStat(); };
   $('#lpAuto').onchange = async (e) => { settings = await L.settings.set({ lpAuto: e.target.checked }); pushVideoPrefs(); };
   $('#lpSmooth').onchange = async (e) => { settings = await L.settings.set({ lpSmooth: e.target.checked }); pushVideoPrefs(); };
   window.saveSrPref = async (p) => { settings = await L.settings.set(p); renderSr(); pushVideoPrefs(); };

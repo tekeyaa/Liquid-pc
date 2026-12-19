@@ -27,7 +27,9 @@ jobs:
           node -p "'Electron ' + require('electron/package.json').version"
 
       - name: Тесты
-        run: npx playwright test tests/liquid.spec.js
+        run: |
+          node --test tests/reliability.test.cjs
+          npx playwright test tests/liquid.spec.js
         env:
           # в рабочих ветках — с профилировщиком: где основной процесс и окно тратят время
           LIQUID_PROFILE: ${{ github.ref != 'refs/heads/main' && 'test-results/prof' || '' }}
@@ -79,39 +81,19 @@ jobs:
           path: test-results/
           retention-days: 7
 
-  # кнопка «Обучить» Liquid RTX: свой Python + PyTorch ставятся с нуля и учат на пробных данных (без видеокарты — на процессоре)
-  rtx-train:
-    if: github.ref != 'refs/heads/main'
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Обучение Liquid RTX из браузера
-        run: node tests/rtx-train.js
-
-  # шейдеры Liquid RTX 2 (раздел 7 webview-preload.js) == эталон на numpy: Chromium без видеокарты (SwiftShader),
-  # случайная сеть на один и на два кадра, кадр нечётного размера; плюс память движка не растёт при смене сетей
-  rtx-gl:
-    if: github.ref != 'refs/heads/main'
+  anime4k:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: numpy и Chromium
+      - name: Chromium
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: |
-          pip install numpy
           npm install --no-save --no-fund --no-audit playwright@1
           npx playwright install --with-deps chromium
-      - name: Шейдеры RTX 2 == эталон
-        run: node tests/rtx2-gl.js
+      - name: Anime4K WebGL
+        run: node tests/anime4k-gl.js

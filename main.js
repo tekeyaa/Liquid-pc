@@ -9,68 +9,17 @@ const { splitInput, decodeSub, keyId, tcpPing, endpoint, flag, explain } = requi
 const { Extensions, POPULAR } = require('./main/extensions');
 const { translateBatch } = require('./main/translate');
 const { Diag, sysInfo } = require('./main/diag');
-const ravu = require('./main/ravu');
-// веса нейросетей Liquid RTX (main/rtx): lite — лёгкая, pro — большая для сильных видеокарт, anime — для рисованного.
-// Читаются с диска по первому запросу, без остановки основного процесса
-const RTX_FILES = { rtx2: 'liquid-rtx2.json', rtx2f: 'liquid-rtx2-2f.json', lite: 'liquid-rtx.json', pro: 'liquid-rtx-pro.json', anime: 'liquid-rtx-anime.json' };
-const rtxNetCache = new Map();
-// свои веса (обученные tools/rtx/gpu) — в %APPDATA%\Liquid\rtx\ — важнее встроенных
-const read = (p) => fs.promises.readFile(p, 'utf8').then(JSON.parse);
-// Liquid RTX 2 (граф U-Net): у каждого слоя 9·cin строк весов по cout (у up — 4·cout) и столько же смещений
-const sane2 = (j) => Array.isArray(j.layers) && j.layers.length > 2 && j.layers.every((l) => ['conv', 'up'].includes(l.op) && typeof l.in === 'string' && typeof l.out === 'string'
-  && l.cin > 0 && l.cout > 0 && [1, 2].includes(l.s) && Array.isArray(l.w) && l.w.length === 9 * l.cin && l.w.every((r) => Array.isArray(r) && r.length === l.cout * (l.op === 'up' ? 4 : 1))
-  && Array.isArray(l.b) && l.b.length === l.cout * (l.op === 'up' ? 4 : 1)) && j.layers[j.layers.length - 1].out === 'res';
-const sane = (j) => j && Array.isArray(j.dims) && Array.isArray(j.layers) && j.layers.length === j.dims.length - 1 && j.dims[0] === 1 && j.dims[j.dims.length - 1] === 4
-  && j.layers.every((l, i) => Array.isArray(l.w) && l.w.length === 9 * j.dims[i] && l.w.every((r) => Array.isArray(r) && r.length === j.dims[i + 1]) && Array.isArray(l.b) && l.b.length === j.dims[i + 1]);
-// Liquid RTX 2 на два кадра (tools/rtx/gpu/rtx2.py, frames = 2): если обучена и не выключена в настройках — вместо
-// сети на один кадр. Дорисовка (обучена на сети на один кадр) накладывается на неё той же разницей весов «с
-// дорисовкой − как было»: у первого слоя — только на вход текущего кадра (строки 0..8)
-const two2 = (j) => j && j.arch === 'g2' && sane2(j) && j.layers[0].cin === 2;
-const rtxNet = (n) => {
-  if (n === 'anime4k') {
-    // Только встроенная модель: не загружаем код шейдеров из профиля.
-    const file = path.join(__dirname, 'main', 'rtx', 'Anime4K_Upscale_CNN_x2_S.glsl');
-    if (!rtxNetCache.has(file)) rtxNetCache.set(file, fs.promises.readFile(file, 'utf8')
-      .then(shader => ({ shader })).catch(err => { rtxNetCache.delete(file); throw err; }));
-    return rtxNetCache.get(file);
-  }
-  if (n === 'rtx2') {
-    let a = 0.5, useTwo = true; try { const st = loadSettings(); if (Number.isFinite(st.srGan)) a = st.srGan / 100; useTwo = st.srTwo !== false; } catch {}
-    const dir = path.join(app.getPath('userData'), 'rtx'), gf = path.join(dir, 'liquid-rtx2-gan.json'), bf = path.join(dir, 'liquid-rtx2-gan-base.json');
-    const tf = path.join(dir, RTX_FILES.rtx2f), twoOn = useTwo && fs.existsSync(tf), gan = a > 0 && fs.existsSync(gf) && fs.existsSync(bf);
-    if (gan || twoOn) {
-      const key = `rtx2:${twoOn ? '2f' : '1f'}:${gan ? a : 0}`;
-      if (!rtxNetCache.has(key)) rtxNetCache.set(key, Promise.all([twoOn ? read(tf) : null, gan ? read(gf) : null, gan ? read(bf) : null]).then(([T, G, B]) => {
-        if (T && !two2(T)) throw new Error('сеть на два кадра не того формата');
-        if (!G) { console.log('[liquid] Liquid RTX 2: сеть на два кадра'); return T; }
-        if (!sane2(G) || !sane2(B) || G.layers.length !== B.layers.length) throw new Error('не тот формат');
-        // дорисовка: без сети на два кадра — смесь «как было» и «с дорисовкой», с ней — разница поверх неё
-        const R = T || B;
-        if (R.layers.length !== G.layers.length) throw new Error('не те размеры');
-        return { ...R, version: `${R.version}·${Math.round(a * 100)}%`, layers: R.layers.map((L, i) => {
-          const g = G.layers[i], K = B.layers[i]; if (K.w.length !== g.w.length || K.b.length !== g.b.length || L.b.length !== g.b.length || L.w.length < g.w.length) throw new Error('не те размеры');
-          return { ...L, w: L.w.map((r, j) => (j < g.w.length ? r.map((x, k) => x + a * (g.w[j][k] - K.w[j][k])) : r)), b: L.b.map((x, k) => x + a * (g.b[k] - K.b[k])) };
-        }) };
-      }).catch((e) => { console.warn('[liquid] Liquid RTX 2:', twoOn ? 'сеть на два кадра или дорисовка не подошла' : 'дорисовка не подошла', e.message); rtxNetCache.delete(key); return null; }));
-      return rtxNetCache.get(key).then((j) => j || (rtxNetCache.delete(key), rtxNet0(n)));
-    }
-  }
-  return rtxNet0(n);
-};
-const rtxNet0 = (n) => {
-  const f = RTX_FILES[n] || RTX_FILES.lite;
-  const read = (p) => fs.promises.readFile(p, 'utf8').then(JSON.parse);
-  if (!rtxNetCache.has(f)) rtxNetCache.set(f, read(path.join(app.getPath('userData'), 'rtx', f))
-    .then((j) => { if (!(j && j.arch === 'g2' ? sane2(j) : sane(j))) throw new Error('не тот формат'); console.log(`[liquid] Liquid RTX: свои веса ${f}`); return j; })
-    .catch((e) => { if (e.code !== 'ENOENT') console.warn(`[liquid] Liquid RTX: свои веса ${f} не подошли (${e.message}), беру встроенные`); return read(path.join(__dirname, 'main', 'rtx', f)); })
-    .catch(() => null));
-  return rtxNetCache.get(f);
-};
+// Единственный источник весов — встроенный шейдер Anime4K.
+let animeShader;
+function loadAnime4K() {
+  if (!animeShader) animeShader = fs.promises.readFile(
+    path.join(__dirname, 'main', 'rtx', 'Anime4K_Upscale_CNN_x2_S.glsl'), 'utf8'
+  ).then(shader => ({ shader })).catch(err => { animeShader = null; throw err; });
+  return animeShader;
+}
+// Удалённые модели переводим в автоматический режим, сохраняя уровень улучшения.
+const srMode = value => value === 'anime4k' ? 'anime4k' : 'auto';
 const os = require('os');
-const { RtxLearn } = require('./main/rtx-learn');
-const { RtxTrain } = require('./main/rtx-train');
-let rtxLearn = null; // режим обучения Liquid RTX (main/rtx-learn.js)
-let rtxTrain = null; // обучение по кнопке: свой Python + PyTorch (main/rtx-train.js)
 
 // Автотесты (tests/): отдельная папка данных, чтобы тест не трогал настоящие настройки, вкладки и входы,
 // и программная отрисовка WebGL — у серверов GitHub нет видеокарты. Обычный запуск это не затрагивает.
@@ -317,8 +266,8 @@ function publicSettings() {
     vpnMode: s.vpnMode || 'smart', autoVpn: s.autoVpn !== false, vpnSites: (s.vpnSites || []).join('\n'), learned: s.learned || [],
     memSaver: s.memSaver !== false, sleepAfter: s.sleepAfter ?? 20, sleepMem: s.sleepMem ?? 1536, restore: s.restore !== false, adblock: s.adblock !== false,
     adAllow: s.adAllow || [], dlAsk: !!s.dlAsk, adScripts: s.adScripts !== false, adScriptsInfo: adblock ? adblock.scriptsInfo() : '',
-    superRes: ['off', 'mid', 'max'].includes(s.superRes) ? s.superRes : 'off', srHdr: !!s.srHdr, vidBar: s.vidBar !== false, lpAuto: s.lpAuto !== false, lpSmooth: s.lpSmooth !== false, srNet: ['auto', 'rtx2', 'pro', 'anime', 'anime4k'].includes(s.srNet) ? s.srNet : 'auto', srGan: Number.isFinite(s.srGan) ? s.srGan : 50, srMaxG: s.srMaxG || 8, srPreG: [0, 2, 4].includes(s.srPreG) ? s.srPreG : 0, srContent: ['auto', 'video', 'anime'].includes(s.srContent) ? s.srContent : 'auto',
-    srDeband: s.srDeband !== false, srTwo: s.srTwo !== false, uaMode: Identity.MODES.includes(s.uaMode) ? s.uaMode : 'chrome', rtxAutoTrain: !!s.rtxAutoTrain, rtxTrainHours: [3, 6, 12].includes(s.rtxTrainHours) ? s.rtxTrainHours : 0, rtxLearn: !!s.rtxLearn, rtxLearnGb: Number(s.rtxLearnGb) || 1, rtxLearnWatch: s.rtxLearnWatch !== false,
+    superRes: ['off', 'mid', 'max'].includes(s.superRes) ? s.superRes : 'off', srHdr: !!s.srHdr, vidBar: s.vidBar !== false, lpAuto: s.lpAuto !== false, lpSmooth: s.lpSmooth !== false, srNet: srMode(s.srNet),
+    srDeband: s.srDeband !== false, uaMode: Identity.MODES.includes(s.uaMode) ? s.uaMode : 'chrome',
     antiDpi: s.antiDpi !== false, antiDpiOn: !!smart.dpi, dns: dnsMode(s),
     version: app.getVersion(), electron: process.versions.electron,
   };
@@ -396,7 +345,7 @@ function createWindow({ priv = false, extra = false, open = '', x, y, from = nul
     // главное окно закрыли, а дополнительные открыты — главным становится одно из них (оно и сохранит вкладки)
     win = BrowserWindow.getAllWindows().find((o) => !o.isDestroyed() && o.__extra) || null;
     if (win) { win.__extra = false; win.webContents.send('win:promote'); }
-    else { if (mini && !mini.isDestroyed()) mini.close(); rtxLearn?.close(); } // без окон браузера закрываем и видео поверх, и фоновое обучение
+    else { if (mini && !mini.isDestroyed()) mini.close(); }
   });
   return w;
 }
@@ -453,7 +402,6 @@ app.on('web-contents-created', (_e, contents) => {
   contents.setMaxListeners(40); // вкладку слушают блокировщик, журнал и интерфейс — 10 по умолчанию мало
   // только объект события: обращение к старым позиционным аргументам Electron 45 отмечает в журнале как устаревшее
   contents.on('console-message', (ev) => {
-    if (contents.__lqLearn) return; // фоновое окно режима обучения — это YouTube, его сообщения не наши
     const level = String(ev.level || ''), message = ev.message, source = String(ev.sourceId || ''), ln = ev.lineNumber;
     if (level !== 'error' && level !== 'warning') return;
     const ours = contents.getType() !== 'webview' || /webview-preload/i.test(source) || String(message).startsWith('[liquid]');
@@ -565,7 +513,7 @@ app.on('web-contents-created', (_e, contents) => {
       t.push({ type: 'separator' });
     }
     if (p.mediaType === 'image' && p.srcURL) {
-      t.push({ label: 'Улучшить картинку (Liquid RTX)', click: () => (p.frame || contents).executeJavaScript(`document.dispatchEvent(new CustomEvent('liquid:imgsr', { detail: { src: ${JSON.stringify(String(p.srcURL))} } }))`).catch(() => {}) });
+      t.push({ label: 'Улучшить картинку (Anime4K)', click: () => (p.frame || contents).executeJavaScript(`document.dispatchEvent(new CustomEvent('liquid:imgsr', { detail: { src: ${JSON.stringify(String(p.srcURL))} } }))`).catch(() => {}) });
       t.push({ label: 'Открыть картинку в новой вкладке', click: () => host().send('tab:open', { url: p.srcURL, background: true }) });
       t.push({ label: 'Сохранить картинку как…', click: () => contents.downloadURL(p.srcURL) });
       t.push({ type: 'separator' });
@@ -573,8 +521,7 @@ app.on('web-contents-created', (_e, contents) => {
     // Плейлист не развернулся в настройках — можно прямо со страницы YouTube: ролики, которые на ней видно
     // (плейлист, канал, поиск, список справа от ролика). Сразу в сбор и ссылками — в буфер обмена
     if (/(^|\.)youtube\.com$/.test((() => { try { return new URL(p.pageURL || contents.getURL()).hostname; } catch { return ''; } })())) {
-      t.push({ label: 'Liquid RTX: ролики этой страницы — в сбор данных', click: () => pageVideos(contents, true) });
-      t.push({ label: 'Скопировать ссылки роликов этой страницы', click: () => pageVideos(contents, false) });
+      t.push({ label: 'Скопировать ссылки роликов этой страницы', click: () => pageVideos(contents) });
       t.push({ type: 'separator' });
     }
     t.push(
@@ -1589,7 +1536,7 @@ async function guardCheck(info) {
 
 
 // ролики, которые сейчас на странице YouTube: сначала из списка плейлиста (если он есть), иначе — все ссылки на ролики
-async function pageVideos(contents, toLearn) {
+async function pageVideos(contents) {
   let ids = [];
   try {
     ids = await contents.executeJavaScript(`(() => {
@@ -1599,14 +1546,8 @@ async function pageVideos(contents, toLearn) {
     })()`);
   } catch {}
   if (!ids.length) { broadcast('toast', { text: 'На этой странице не нашлось роликов', error: true }); return; }
-  if (toLearn) {
-    if (!rtxLearn || !loadSettings().rtxLearn) { broadcast('toast', { text: 'Сначала включи «Сбор данных с YouTube» в настройках видео', error: true }); return; }
-    const n = await rtxLearn.addText(ids.join(' ')).catch(() => 0);
-    broadcast('toast', { text: `Liquid RTX: в очередь сбора ${n} из ${ids.length} роликов страницы${n < ids.length ? ' (остальные уже были)' : ''}. Прокрути плейлист ниже — и повтори, чтобы взять ещё` });
-  } else {
     clipboard.writeText(ids.map((id) => 'https://www.youtube.com/watch?v=' + id).join('\n'));
-    broadcast('toast', { text: `Скопировано ссылок: ${ids.length}. Вставь их в «Добавить ролики или плейлист»` });
-  }
+    broadcast('toast', { text: 'Скопировано ссылок: ' + ids.length });
 }
 
 // ---------- IPC ----------
@@ -1642,19 +1583,9 @@ function registerIpc() {
     if ('vidBar' in patch) s.vidBar = !!patch.vidBar;
     if ('lpAuto' in patch) s.lpAuto = !!patch.lpAuto;
     if ('lpSmooth' in patch) s.lpSmooth = !!patch.lpSmooth;
-    if ('srNet' in patch) s.srNet = ['auto', 'rtx2', 'pro', 'anime', 'anime4k'].includes(patch.srNet) ? patch.srNet : 'auto';
-    if ('srGan' in patch) { s.srGan = Math.max(0, Math.min(200, Math.round(Number(patch.srGan) || 0))); }
-    if ('srMaxG' in patch) s.srMaxG = [2, 3, 4, 6, 8].includes(Number(patch.srMaxG)) ? Number(patch.srMaxG) : 8;
-    if ('srPreG' in patch) s.srPreG = [0, 2, 4].includes(Number(patch.srPreG)) ? Number(patch.srPreG) : 0;
+    if ('srNet' in patch) s.srNet = srMode(patch.srNet);
     if ('srDeband' in patch) s.srDeband = !!patch.srDeband;
-    if ('srTwo' in patch) s.srTwo = !!patch.srTwo;
     if ('uaMode' in patch) { s.uaMode = Identity.MODES.includes(patch.uaMode) ? patch.uaMode : 'chrome'; if (s.uaMode !== ID.mode) applyIdentity(s.uaMode); }
-    if ('rtxAutoTrain' in patch) s.rtxAutoTrain = !!patch.rtxAutoTrain;
-    if ('rtxTrainHours' in patch) s.rtxTrainHours = [3, 6, 12].includes(Number(patch.rtxTrainHours)) ? Number(patch.rtxTrainHours) : 0;
-    if ('rtxLearn' in patch) { s.rtxLearn = !!patch.rtxLearn; if (!s.rtxLearn && rtxLearn) rtxLearn.close(); }
-    if ('rtxLearnWatch' in patch) s.rtxLearnWatch = !!patch.rtxLearnWatch;
-    if ('rtxLearnGb' in patch) s.rtxLearnGb = Math.min(50, Math.max(0.2, Number(patch.rtxLearnGb) || 1));
-    if ('srContent' in patch) s.srContent = ['auto', 'video', 'anime'].includes(patch.srContent) ? patch.srContent : 'auto';
     if ('adblock' in patch) { s.adblock = !!patch.adblock; if (adblock) adblock.enabled = s.adblock; }
     if ('adScripts' in patch) { s.adScripts = !!patch.adScripts; if (adblock) adblock.scripts = s.adScripts; diag.log('info', 'блокировщик', `скриптлеты ${s.adScripts ? 'включены' : 'выключены'} в настройках`); }
     if ('adAllowToggle' in patch) {
@@ -1714,15 +1645,14 @@ function registerIpc() {
   };
   const sugCache = new Map();
   // настройки видео для фреймов (в главную страницу их присылает окно браузера)
-  // Liquid RTX: таблицы весов апскейлера RAVU для страниц (читаются с диска один раз, потом из памяти)
   // Liquid Player просит полный экран, а «жест пользователя» уже израсходовал сайт — повторяем запрос от имени
   // пользователя в том же фрейме (только для страниц во вкладках)
   ipcMain.handle('lp:gesture', async (e) => {
     if (e.sender.getType() !== 'webview' || !e.senderFrame) return false;
     try { await e.senderFrame.executeJavaScript(`document.dispatchEvent(new CustomEvent('liquid:lpfs'))`, true); return true; } catch { return false; }
   });
-  ipcMain.handle('sr:net', (_e, n) => rtxNet(String(n || 'lite')));
-  // Liquid RTX для картинок: картинки сайтов почти всегда лежат на другом домене, и странице читать их нельзя —
+  ipcMain.handle('sr:net', (_e, n) => n === 'anime4k' ? loadAnime4K() : null);
+  // Anime4K для картинок: картинки сайтов почти всегда лежат на другом домене, и странице читать их нельзя —
   // скачиваем сами (с входом и куками вкладки) и отдаём байты. Только вкладкам, только картинки до 20 МБ
   ipcMain.handle('img:fetch', async (e, url) => {
     if (e.sender.getType() !== 'webview' || !/^https?:\/\//.test(String(url))) return null;
@@ -1733,16 +1663,7 @@ function registerIpc() {
       return b.length <= 20 * 1048576 ? new Uint8Array(b) : null;
     } catch { return null; }
   });
-  ipcMain.handle('sr:ravu', async (_e, r) => { try { return await ravu.load(String(r)); } catch (err) { console.warn('[liquid] RAVU:', err.message); return null; } });
-  ipcMain.handle('video:prefs', () => { const st = loadSettings(); return { sr: ['off', 'mid', 'max'].includes(st.superRes) ? st.superRes : 'off', srHdr: !!st.srHdr, bar: st.vidBar !== false, lpAuto: st.lpAuto !== false, lpSmooth: st.lpSmooth !== false, srNet: ['auto', 'rtx2', 'pro', 'anime', 'anime4k'].includes(st.srNet) ? st.srNet : 'auto', gan: Number.isFinite(st.srGan) ? st.srGan : 50, maxG: st.srMaxG || 8, preG: [0, 2, 4].includes(st.srPreG) ? st.srPreG : 0, srContent: ['auto', 'video', 'anime'].includes(st.srContent) ? st.srContent : 'auto', learn: !!st.rtxLearn, deband: st.srDeband !== false, two: st.srTwo !== false }; });
-  // режим обучения: вкладка YouTube сообщает «у этого ролика есть 1080p и 4K» — в очередь
-  ipcMain.on('rtx:seen', (e, m) => { if (e.sender.getType() === 'webview' && rtxLearn && rtxLearn.on() && m) rtxLearn.add(String(m.id || ''), String(m.title || ''), 'auto'); });
-  ipcMain.handle('rtxlearn:status', () => (rtxLearn ? rtxLearn.status() : null));
-  ipcMain.handle('rtxlearn:add', async (_e, text) => (rtxLearn ? rtxLearn.addText(String(text || '')) : 0));
-  ipcMain.handle('rtxtrain:start', (_e, net, hours) => (rtxTrain ? rtxTrain.start(net === 'gan' ? 'gan' : 'auto', [], [3, 6, 12].includes(Number(hours)) ? Number(hours) : 0) : false));
-  ipcMain.handle('rtxtrain:stop', () => { if (rtxTrain) rtxTrain.stop(); });
-  ipcMain.handle('rtxtrain:state', () => (rtxTrain ? rtxTrain.state() : null));
-  ipcMain.handle('rtxlearn:open', () => { if (!rtxLearn) return; fs.mkdirSync(rtxLearn.dir, { recursive: true }); shell.openPath(rtxLearn.dir); });
+  ipcMain.handle('video:prefs', () => { const st = loadSettings(); return { sr: ['off', 'mid', 'max'].includes(st.superRes) ? st.superRes : 'off', srHdr: !!st.srHdr, bar: st.vidBar !== false, lpAuto: st.lpAuto !== false, lpSmooth: st.lpSmooth !== false, srNet: srMode(st.srNet), deband: st.srDeband !== false }; });
   ipcMain.handle('search:suggest', async (e, q) => {
     q = String(q || '').trim().slice(0, 120);
     if (!q || e.sender.session !== ses || /^[a-z]+:\/\//i.test(q)) return [];
@@ -2275,26 +2196,6 @@ app.whenReady().then(async () => {
   await smart.start().catch(() => {});
   syncSmartLists();
   adblock = new AdBlock(app.getPath('userData'));
-  rtxLearn = new RtxLearn({ dir: path.join(app.getPath('userData'), 'rtx-learn'), partition: PARTITION, BrowserWindow, webContents, settings: loadSettings,
-    log: (lv, src, msg) => diag.log(lv, src, msg), urlFor: TEST && process.env.LIQUID_LEARN_URL ? (id) => process.env.LIQUID_LEARN_URL.replace('{id}', id) : null });
-  rtxTrain = new RtxTrain({ dir: path.join(app.getPath('userData'), 'rtx-train'), scripts: path.join(__dirname, 'tools', 'rtx', 'gpu'), weights: path.join(__dirname, 'main', 'rtx'),
-    data: path.join(app.getPath('userData'), 'rtx-learn', 'data'), out: path.join(app.getPath('userData'), 'rtx'),
-    log: (lv, src, msg) => diag.log(lv, src, msg), onDone: () => rtxNetCache.clear() }); // новые веса — новым вкладкам
-  // Сбор идёт и во время обучения: обучение упирается в количество данных, а не в скорость, и новые ролики важнее
-  // тех процентов скорости, что отнимает нарезка (видеодекодер у видеокарты отдельный). Ждём только пока скачивается
-  // Python/PyTorch (первый запуск) — чтобы не делить интернет
-  rtxLearn.pause = () => !!rtxTrain.busy && rtxTrain.st.phase === 'setup';
-  // автообучение: место под данные заполнилось — учим сами (когда никто не смотрит видео и кадры не нарезаются).
-  // Учим один раз на каждый новый набор: пока данные те же (размер и число роликов), повторно не начинаем
-  setInterval(() => {
-    const st = loadSettings();
-    if (!st.rtxAutoTrain || !st.rtxLearn || rtxTrain.busy || rtxLearn.busy || rtxLearn.watching()) return;
-    const s = rtxLearn.status(); if (s.bytes < s.budget) return;
-    const key = `${s.bytes}:${s.done}`; if (st.rtxAutoKey === key) return;
-    st.rtxAutoKey = key; saveSettings(st);
-    diag.log('info', 'Liquid RTX обучение', `место под данные заполнено — автообучение${st.rtxTrainHours ? ` на ${st.rtxTrainHours} ч` : ''}`);
-    rtxTrain.start('auto', [], st.rtxTrainHours || 0);
-  }, 60_000).unref?.();
   if (TEST && (process.env.LIQUID_PERF_NOADBLOCK || process.env.LIQUID_PERF_NOHOOKS)) adblock.init = async () => false; // замер скорости без блокировщика
   const st0 = loadSettings();
   adblock.enabled = st0.adblock !== false;
@@ -2375,7 +2276,7 @@ app.whenReady().then(async () => {
 
 });
 
-app.on('before-quit', () => { rtxLearn?.close(); rtxTrain?.stop(); if (xray) xray.stop(); dpiXray?.stop(); try { globalShortcut.unregisterAll(); } catch {} });
+app.on('before-quit', () => {   if (xray) xray.stop(); dpiXray?.stop(); try { globalShortcut.unregisterAll(); } catch {} });
 app.on('window-all-closed', () => { if (xray) xray.stop(); app.quit(); });
 
 // Одна копия приложения

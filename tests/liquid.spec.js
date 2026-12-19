@@ -226,8 +226,8 @@ test('видео с превью «главной» идёт в плеере р�
     expect(st.layer, 'нет слоя чёткости в плеере ролика').toBe(true);
     expect(st.layerVisible).toBe(true);
     expect(st.layerW).toBeGreaterThan(800);
-    // Liquid RTX: лучшая ступень, которую умеет видеокарта, — нейросеть (веса из main) или RAVU (таблицы из main)
-    if (st.gl2) await expect.poll(() => inTab(`document.querySelector('#watch canvas[data-lq-sr]')?.dataset.lqSrBest || ''`), { timeout: 30_000 }).toMatch(/^(rtx2|pro|net|anime|r2)$/);
+    // Без поддержки float-текстур остаётся только FSR.
+    if (st.gl2) await expect.poll(() => inTab(`document.querySelector('#watch canvas[data-lq-sr]')?.dataset.lqSrBest || ''`), { timeout: 30_000 }).toMatch(/^(anime4k|fsr)$/);
   }
   // у серверов тестов нет видеокарты: чёткость и видео считает процессор — выключаем, чтобы не мешать следующим тестам
   await win.evaluate(() => document.querySelector('#srLevel [data-v="off"]').click());
@@ -253,7 +253,7 @@ test('Liquid Player: свой плеер на весь экран рисует �
   await inTabGesture(`document.dispatchEvent(new CustomEvent('liquid:player'))`);
   await expect.poll(() => inTab(`!!document.querySelector('lq-player')`)).toBe(true);
   await expect.poll(() => inTab(`document.fullscreenElement ? document.fullscreenElement.tagName : ''`)).toBe('LQ-PLAYER');
-  if (caps.gl2) await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 40_000 }).toMatch(caps.fbf ? /^(rtx2|pro|net|anime)$/ : /^r2$/);
+  if (caps.gl2) await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 40_000 }).toMatch(caps.fbf ? /^anime4k$/ : /^fsr$/);
   // 60 кадров: частота видео определена верно (тестовое видео — 25 кадров), кадры и с дорисовкой продолжают идти
   if (caps.fbf) {
     await expect.poll(() => inTab(`+(document.querySelector('lq-player').dataset.lqFps || 0)`), { timeout: 30_000 }).toBeGreaterThan(23);
@@ -268,14 +268,11 @@ test('Liquid Player: свой плеер на весь экран рисует �
     expect(await inTab(`document.querySelector('lq-player').dataset.lqErr || ''`)).toBe('');
     expect(await inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`)).not.toBe('');
   }
-  // ручной выбор сети: «Аниме» — рисует аниме-сеть, «авто» — снова по видеокарте
   if (caps.fbf) {
-    await win.evaluate(() => window.saveSrPref({ srNet: 'anime' }));
-    await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 60_000 }).toBe('anime');
     await win.evaluate(() => window.saveSrPref({ srNet: 'anime4k' }));
     await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 60_000 }).toBe('anime4k');
     await win.evaluate(() => window.saveSrPref({ srNet: 'auto' }));
-    await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 40_000 }).toMatch(/^(rtx2|pro|net|anime)$/);
+    await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 40_000 }).toMatch(/^anime4k$/);
   }
   // видео сайта продолжает идти под нашим плеером
   const t0 = await inTab(`document.getElementById('v').currentTime`);
@@ -343,19 +340,12 @@ test('безопасный DNS включается и выключается в
   await expect.poll(() => win.evaluate(() => settings.dns)).toBe('auto');
 });
 
-test('режим обучения Liquid RTX: включается, берёт ссылки YouTube в очередь, выключается', async () => {
-  expect((await win.evaluate(() => window.liquid.rtxLearn.status())).on).toBe(false);
-  const flip = (on) => win.evaluate((v) => { const s = document.getElementById('rtxLearn'); s.checked = v; s.dispatchEvent(new Event('change')); }, on);
-  await flip(true);
-  await expect.poll(() => win.evaluate(() => window.liquid.rtxLearn.status().then((s) => s.on))).toBe(true);
-  // ссылка, она же короткой ссылкой (повтор), и мусор — в очереди одна
-  const n = await win.evaluate(() => window.liquid.rtxLearn.add('https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=5 https://youtu.be/aqz-KE-bpKQ не-ссылка'));
-  await flip(false); // сразу выключаем: тест не должен ходить на YouTube
-  expect(n).toBe(1);
-  const st = await win.evaluate(() => window.liquid.rtxLearn.status());
-  expect(st.queued).toBe(1);
-  await expect.poll(() => win.evaluate(() => window.liquid.rtxLearn.status().then((s) => s.on))).toBe(false);
-  expect(await win.evaluate(() => document.getElementById('rtxLearnBox').hidden)).toBe(true);
+test('Старые модели заменяются автоматическим режимом', async () => {
+  const result = await win.evaluate(async () => {
+    const s = await window.liquid.settings.set({ srNet: 'rtx2' });
+    return [s.srNet, !!window.liquid.rtxLearn, !!document.getElementById('rtxLearn')];
+  });
+  expect(result).toEqual(['auto', false, false]);
 });
 test('«Почему не открылось?»: рабочий сайт — «отвечает нормально»', async () => {
   const r = await win.evaluate((u) => L.net.diagnose(u), `${base}/article.html`);
