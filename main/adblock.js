@@ -276,8 +276,17 @@ class AdBlock {
     if (!hostname) return [];
     const { active, scripts } = b.getCosmeticsFilters({ url, hostname, domain, getBaseRules: false, getInjectionRules: true, getExtendedRules: false, getRulesFromHostname: true, getRulesFromDOM: false });
     if (active === false || !scripts.length) return [];
-    this.injected = (this.injected || 0) + 1;
-    return scripts;
+    // Некоторые сочетания скриптлетов ломают запуск ytd-app даже при успешном HTTP.
+    // На YouTube оставляем только проверенные операции с рекламными полями плеера.
+    // Порядок правил в обновляемых списках непостоянен. Смотрим аргументы, а не индексы.
+    const selected = /(^|\.)youtube\.com$/i.test(hostname) ? scripts.filter(code => {
+      const start = code.lastIndexOf('[`');
+      if (start < 0) return false;
+      const arg = code.slice(start + 2).split('`')[0].replaceAll('\\.', '.');
+      return /^(?:ytInitialPlayerResponse\.(?:playerAds|adPlacements|adSlots)$|playerResponse\.adPlacements%20playerResponse\.playerAds(?:%20|$)|adPlacements%20adSlots%20playerResponse\.adPlacements(?:%20|$))/.test(arg);
+    }) : scripts;
+    if (selected.length) this.injected = (this.injected || 0) + 1;
+    return selected;
   }
 
   scriptletCount() { try { return ((this.blocker && this.blocker.resources && this.blocker.resources.scriptlets) || []).length; } catch { return 0; } }

@@ -13,6 +13,60 @@ const section = src.slice(src.indexOf('const SR_VS = `'), src.indexOf('// ------
     page.on('pageerror', console.error);
     await page.evaluate(shader => { window.model = { shader }; }, read('main/rtx/Anime4K_Upscale_CNN_x2_S.glsl'));
     await page.addScriptTag({ content: 'const vt = {}, ipcRenderer = { invoke: async (_, name) => name === "anime4k" ? window.model : null };\n' + section });
+    await page.addScriptTag({ content: src.slice(src.indexOf('const FG_LUMA ='), src.indexOf('// Следит, успевает ли видеокарта')) +
+      '\nconst lp = {}; vt.graphs = new WeakMap();\n' + src.slice(src.indexOf('function lpReleaseAudio('), src.indexOf('function lpResetTiming(')) });
+    const check = await page.evaluate(async () => {
+      // Проверяем импульс для звукового тракта с точностью до одного отсчёта.
+      const ctx = new OfflineAudioContext(1, 12000, 48000), gain = ctx.createGain();
+      const v = { volume: 1 }, g = { ctx, gain };
+      vt.graphs.set(v, g); gain.connect(ctx.destination);
+      const pulse = ctx.createBufferSource();
+      pulse.buffer = ctx.createBuffer(1, 1, 48000); pulse.buffer.getChannelData(0)[0] = 1;
+      pulse.connect(gain); pulse.start(0);
+      const suspended = ctx.suspend(0);
+      const render = ctx.startRendering();
+      await suspended;
+      // Оффлайн-контекст приостановлен. Используем тот же узел задержки, что и при воспроизведении.
+      g.ctx = { state: 'running', baseLatency: 0, destination: ctx.destination, createDelay: n => ctx.createDelay(n) };
+      if (!lpAudioDelay(v, 0.1)) throw Error('audio not connected');
+      await ctx.resume();
+      const peak = (await render).getChannelData(0).findIndex(x => x > 0.5);
+      lpReleaseAudio(v);
+      const E = new RtxEngine(document.createElement('canvas')), gl = E.gl;
+      E.size(96, 64);
+      const fg = new FrameGen(E);
+      for (let i=0; !fg.ready(); i++) {
+        if (i > 100) throw Error('frame shaders failed');
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      fg.configure(0.1); fg.ensureOut(96,64); fg.rate=1;
+      const frame = document.createElement('canvas'); frame.width=96; frame.height=64;
+      const c = frame.getContext('2d');
+      const push = i => {
+        c.fillStyle = i === 6 ? '#fff' : '#111'; c.fillRect(0,0,96,64);
+        c.fillStyle = '#ddd'; c.fillRect(12+i*3,20,20,20);
+        E.upload(frame,96,64);
+        const r = fg.push(96,64,i/25,i*40,true);
+        if (!(r === 'wait' ? fg.resolve(true) : r)) throw Error('unexpected duplicate');
+        E.outFb = fg.fbFor(true); E.draw(null,96,64,[0,0,1,1],'off',false,0,'video'); E.outFb = null;
+        fg.commit(); fg.fresh = true;
+        fg.present(i*40,false,i*40,i/25);
+      };
+      for(let i=0; i<6; i++) push(i);
+      const middle = fg.pairAt(0.14);
+      const future = !!middle.next, slots = fg.history.length;
+      push(6);
+      const cut = fg.history.at(-1).field === null;
+      const pixels = new Uint8Array(4);
+      fg.present(350,false,350,0.35);
+      gl.readPixels(5,5,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+      const error = gl.getError();
+      E.destroy();
+      return { peak, future, slots, cut, error, white: pixels[0], released: !g.fgDelay };
+    });
+    console.log(check);
+    assert.ok(Math.abs(check.peak - 4800) <= 1 && check.released);
+    assert.ok(check.future && check.cut && check.slots === 4 && check.white > 240 && !check.error);
     const result = await page.evaluate(async () => {
       const E = new RtxEngine(document.createElement('canvas')), gl = E.gl;
       const frame = document.createElement('canvas'), ctx = frame.getContext('2d');

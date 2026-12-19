@@ -497,11 +497,13 @@ function mainVideo() {
   const vs = videos().filter((v) => v.offsetWidth > 120);
   return vs.find((v) => !v.paused) || vs.sort((a, b) => b.offsetWidth * b.offsetHeight - a.offsetWidth * a.offsetHeight)[0] || null;
 }
-function graph(v) {
+function graph(v, supplied) {
   let g = vt.graphs.get(v);
   if (g) return g;
-  const ctx = new AudioContext();
-  const src = ctx.createMediaElementSource(v);
+  const ctx = supplied || new AudioContext({ latencyHint: 'interactive' });
+  let src;
+  try { src = ctx.createMediaElementSource(v); }
+  catch (e) { if (!supplied) ctx.close().catch(() => {}); throw e; }
   const comp = ctx.createDynamicsCompressor();
   comp.threshold.value = -26; comp.knee.value = 28; comp.ratio.value = 4; comp.attack.value = 0.004; comp.release.value = 0.25;
   const gain = ctx.createGain();
@@ -509,7 +511,7 @@ function graph(v) {
   g = { ctx, src, comp, gain, compOn: false };
   vt.graphs.set(v, g);
   const resume = () => { if (ctx.state === 'suspended') ctx.resume(); };
-  document.addEventListener('pointerdown', resume, true);
+  if (ctx.state === 'suspended') document.addEventListener('pointerdown', resume, { capture: true, once: true });
   v.addEventListener('play', resume);
   resume();
   return g;
@@ -631,7 +633,7 @@ function videoCmd(m) {
     if (m.srNet) { vt.srNet = m.srNet; if (lp.open) lpApplyNet(); }
     if (m.lpSmooth != null) { vt.lpSmooth = !!m.lpSmooth; if (lp.open) { lp.dirty = true; lpRender(); } }
     if (m.deband != null) { vt.srDeband = !!m.deband; for (const r of vt.srMap.values()) r.dirty = true; if (lp.open) lp.dirty = true; }
-    if (m.sr != null) { vt.sr = m.sr; vt.srHdr = !!m.srHdr; srSync(); if (lp.open) { lp.dirty = true; lpRender(); } }
+    if (m.sr != null) { vt.sr = m.sr; vt.srHdr = !!m.srHdr; srSync(); if (lp.open) { lpLayout(); lp.dirty = true; lpRender(); } }
     return;
   }
   if (m.op === 'overlay') { const v0 = mainVideo(); if (v0) { barShow(v0, true); barOpen(!bar.open); } return; }
@@ -1215,9 +1217,9 @@ class RtxEngine {
 // 1) яркость кадра уменьшается до ~960 точек по ширине и ещё трижды вдвое (пирамида);
 // 2) для каждой точки ищется, куда сдвинулась картинка между прошлым и новым кадром: грубо на самой маленькой копии
 //    (до ±96 точек 1080p за кадр), потом уточняется на каждой следующей и до долей точки;
-// 3) на каждом обновлении экрана оба готовых кадра (уже после Anime4K) сдвигаются навстречу друг другу на нужную
-//    долю пути и смешиваются. Где сдвиг не нашёлся (быстрое движение, что-то появилось из-за края) — берётся
-//    ближайший настоящий кадр, без «ореолов». Показ отстаёт от видео на один кадр (~33–42 мс) — звук этого не замечает.
+// 3) Готовые кадры и поля движения храним в кольце. В обычном режиме смотрим
+//    и на следующее движение. В коротком режиме нужна только последняя пара.
+//    Смена сцены, перекрытия и неоднозначное движение ограничивают интерполяцию.
 const FG_LUMA = `#version 300 es
 precision highp float; uniform sampler2D src; uniform vec2 dsz; out vec4 o;
 void main(){ vec2 c = gl_FragCoord.xy / dsz, h = 0.25 / dsz;
@@ -1244,28 +1246,57 @@ void main(){
     float dx = xm - 2.0 * braw + xp, dy = ym - 2.0 * braw + yp;
     if (dx > 1e-5) off.x = clamp((xm - xp) / (2.0 * dx), -0.5, 0.5);
     if (dy > 1e-5) off.y = clamp((ym - yp) / (2.0 * dy), -0.5, 0.5); }
+  // На однородной поверхности выбираем неподвижную картинку вместо случайного вектора.
+  float still = cost(x, vec2(0.0));
+  if (still < 0.003 || still + 0.001 < braw) { best = vec2(0.0); off = vec2(0.0); braw = still; }
   o = vec4(best + off, braw, 1.0); }`;
 const FG_SMOOTH = `#version 300 es
 precision highp float; uniform sampler2D fl; uniform ivec2 sz; out vec4 o;
-void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec4 a = vec4(0.0); float cz = 0.0, wz = 0.0;
+void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec4 a = vec4(0.0); float cz = 0.0, wz = 0.0; vec4 center = texelFetch(fl, p, 0);
   for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec4 f = texelFetch(fl, clamp(p + ivec2(i, j), ivec2(0), sz - 1), 0);
-    float w = 1.0 / (f.z + 0.004); a.xy += f.xy * w; cz += f.z * w; wz += w; }
+    // Не переносим движение фона через контур объекта.
+    float w = (1.0 - smoothstep(0.6, 3.0, length(f.xy - center.xy))) / (f.z + 0.004); a.xy += f.xy * w; cz += f.z * w; wz += w; }
   o = vec4(a.xy / wz, cz / wz, 1.0); }`;
 const FG_DIFF = `#version 300 es
 precision highp float; uniform sampler2D a, b; uniform ivec2 sz; out vec4 o;
 void main(){ float s = 0.0;
   for (int y = 0; y < sz.y; y++) for (int x = 0; x < sz.x; x++) s += abs(texelFetch(a, ivec2(x, y), 0).r - texelFetch(b, ivec2(x, y), 0).r);
-  o = vec4(clamp(s / float(sz.x * sz.y) * 50.0, 0.0, 1.0), 0.0, 0.0, 1.0); }`;
+  float delta = s / float(sz.x * sz.y);
+  o = vec4(clamp(delta * 50.0, 0.0, 1.0), delta, 0.0, 1.0); }`;
 const FG_OUT = `#version 300 es
-precision highp float; uniform sampler2D ta, tb, fl; uniform vec2 osz, fsz; uniform float t; out vec4 o;
+precision highp float; uniform sampler2D ta, tb, fl, future;
+uniform vec2 osz, fsz; uniform float t, checkNext, timeRatio; out vec4 o;
 void main(){
-  vec2 x = gl_FragCoord.xy; vec4 f = texture(fl, vec2(x.x / osz.x, 1.0 - x.y / osz.y));
-  vec2 D = vec2(f.x * osz.x / fsz.x, -f.y * osz.y / fsz.y);
-  vec3 ca = texture(ta, (x - t * D) / osz).rgb, cb = texture(tb, (x + (1.0 - t) * D) / osz).rgb;
-  float df = dot(abs(ca - cb), vec3(0.299, 0.587, 0.114));
-  float conf = (1.0 - smoothstep(0.04, 0.16, df)) * (1.0 - smoothstep(0.03, 0.09, f.z));
-  vec3 near = t < 0.5 ? texture(ta, x / osz).rgb : texture(tb, x / osz).rgb;
-  o = vec4(mix(near, mix(ca, cb, t), conf), 1.0); }`;
+  vec2 uv = gl_FragCoord.xy / osz;
+  vec3 a = texture(ta, uv).rgb, b = texture(tb, uv).rgb;
+  vec3 nearest = t < 0.5 ? a : b;
+  if (t <= 0.001 || t >= 0.999) { o = vec4(nearest, 1.0); return; }
+  vec2 p = vec2(uv.x, 1.0 - uv.y);
+  // Поле привязано к середине интервала. Возвращаемся к ней из точки показа.
+  vec4 guess = texture(fl, p);
+  vec2 mid = p + (0.5 - t) * guess.xy / fsz;
+  vec4 f = texture(fl, mid);
+  vec2 d = vec2(f.x, -f.y) / fsz;
+  vec2 u = uv - t*d, v = uv + (1.0-t)*d;
+  if (any(lessThan(min(u,v),vec2(0.0))) || any(greaterThan(max(u,v),vec2(1.0)))) {
+    o = vec4(nearest,1.0); return;
+  }
+  vec3 ca = texture(ta,u).rgb, cb = texture(tb,v).rgb;
+  vec3 weights = vec3(0.299,0.587,0.114);
+  float err = dot(abs(ca-cb), weights);
+  float raw = dot(abs(a-b), weights);
+  float conf = (1.0-smoothstep(0.025,0.11,err)) * (1.0-smoothstep(0.02,0.075,f.z));
+  conf *= 1.0-smoothstep(0.8,3.0,length(f.xy-guess.xy));
+  // Неподвижные надписи, тонкие линии и границы перекрытия.
+  if (raw < 0.012 && dot(abs(a-ca)+abs(b-cb),weights) > 0.045) conf = 0.0;
+  if (checkNext > 0.5) {
+    vec4 next = texture(future, mid + 0.5*(1.0+timeRatio)*f.xy/fsz);
+    float mismatch = length(next.xy - f.xy*timeRatio) / (1.0+0.12*length(f.xy));
+    conf *= 1.0 - smoothstep(0.7,3.0,mismatch) * (1.0-smoothstep(0.025,0.08,next.z));
+  }
+  // Низкая уверенность: один реальный кадр, без полупрозрачного двойника.
+  o = vec4(mix(nearest,mix(ca,cb,t),smoothstep(0.32,0.82,conf)),1.0);
+}`;
 const FG_LIMIT = 60;
 class FrameGen {
   constructor(eng) {
@@ -1275,42 +1306,56 @@ class FrameGen {
     const P = (fs) => eng.prog(fs, SR_VS3);
     this.p = { luma: P(FG_LUMA), down: P(FG_DOWN), search: P(FG_SEARCH), smooth: P(FG_SMOOTH), diff: P(FG_DIFF), out: P(FG_OUT) };
     this.pyr = []; this.fl = []; this.slots = []; this.vw = 0; this.vh = 0; this.ow = 0; this.oh = 0;
-    this.dupBuf = new Uint8Array(4); this.raw = []; this.dups = []; this.acc = [];
+    this.depth = 2; this.history = []; this.dupBuf = new Uint8Array(4); this.raw = []; this.dups = []; this.acc = [];
     // «повтор ли кадр» читаем с видеокарты без ожидания: в буфер (PBO) + метка (fence), ответ — на следующих кадрах
     this.pbo = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo); gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     this.pend = null; this.lagS = 0; this.waitN = 0; this.syncN = 0;
     this.restart();
   }
   ready() { return this.ok && Object.values(this.p).every((p) => this.e.ready(p)); }
-  // видеопамять дорисовки (МБ): два готовых кадра размером с экран + пирамиды яркости и движение
-  vram() { return Math.round((this.ow * this.oh * 4 * 2 + (this.lv ? this.lv.reduce((a, [w, h]) => a + w * h * (2 * 3 + 8), 0) + this.lv[0][0] * this.lv[0][1] * 8 : 0)) / 1048576); }
-  restart() { this.n = 0; this.sa = this.sb = null; this.ofs = null; this.lastT = -1; this.pb = -1; this.flowOk = false; this.drop(); }
+  vram() {
+    const bytes = a => a.flat().reduce((n,x) => n + x.w*x.h*x.bytes, 0);
+    return Math.round((bytes(this.slots) + bytes(this.pyr) + bytes(this.fl)) / 1048576);
+  }
+  restart() {
+    this.history = []; this.n = 0; this.sa = this.sb = null; this.ofs = null;
+    this.lastT = -1; this.lastPair = null; this.pb = -1; this.pa = -1; this.lastStamp = null;
+    this.cut = false; this.drop();
+  }
+  configure(delay) {
+    const depth = delay > 0 ? 4 : 2;
+    this.delay = delay;
+    if (depth === this.depth) return;
+    this.depth = depth; this.restart();
+    this.free(this.slots); this.slots = []; this.ow = this.oh = 0;
+    this.vw = 0; // на следующем push пересоздаём поля в нужном количестве
+  }
   drop() { if (this.pend) { this.gl.deleteSync(this.pend.sync); this.pend = null; } }
   mk(fmt, w, h) {
     const gl = this.gl, t = this.e.tex(gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, fmt === gl.RGBA8 ? gl.RGBA : fmt === gl.R16F ? gl.RED : gl.RGBA, fmt === gl.RGBA8 ? gl.UNSIGNED_BYTE : gl.HALF_FLOAT, null);
     const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null); return { t, f, w, h };
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); return { t, f, w, h, bytes: fmt === gl.RGBA8 ? 4 : fmt === gl.R16F ? 2 : 8 };
   }
   free(list) { const gl = this.gl; for (const x of list.flat()) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); } }
   // пирамида яркости под размер видео: 3 штуки по кругу (прошлый, текущий, входящий)
   ensureSrc(vw, vh) {
     if (vw === this.vw && vh === this.vh) return;
     const gl = this.gl; this.free(this.pyr); this.free(this.fl); this.free(this.dd ? [this.dd] : []);
-    let f = 1; while (vw / f > 960) f *= 2;
+    let f = 1; while (Math.max(vw, vh) / f > 960) f *= 2;
     const lv = []; for (let i = 0, w = Math.ceil(vw / f), h = Math.ceil(vh / f); i < 4; i++, w = Math.ceil(w / 2), h = Math.ceil(h / 2)) lv.push([Math.max(2, w), Math.max(2, h)]);
     this.lv = lv;
     this.pyr = [0, 1, 2].map(() => lv.map(([w, h]) => this.mk(gl.R16F, w, h)));
-    this.fl = lv.map(([w, h]) => this.mk(gl.RGBA16F, w, h)); this.flS = this.mk(gl.RGBA16F, lv[0][0], lv[0][1]);
-    this.fl.push(this.flS);
+    this.fl = lv.map(([w, h]) => this.mk(gl.RGBA16F, w, h)); this.fields = Array.from({ length: this.depth - 1 }, () => this.mk(gl.RGBA16F, lv[0][0], lv[0][1]));
+    this.fl.push(...this.fields); this.fieldIndex = 0;
     this.dd = this.mk(gl.RGBA8, 1, 1);
     this.vw = vw; this.vh = vh; this.pi = 0; this.pa = -1; this.pb = -1; this.restart();
   }
-  // готовые кадры (после Anime4K) — 2 штуки по кругу, размером с холст
+  // готовые кадры (после Anime4K) — кольцо из 2 или 4 текстур размером с холст
   ensureOut(ow, oh) {
     if (ow === this.ow && oh === this.oh) return;
     this.free(this.slots); const gl = this.gl;
-    this.slots = [this.mk(gl.RGBA8, ow, oh), this.mk(gl.RGBA8, ow, oh)]; this.ow = ow; this.oh = oh; this.sB = 0; this.n = 0;
+    this.slots = Array.from({ length: this.depth }, () => this.mk(gl.RGBA8, ow, oh)); this.history = []; this.ow = ow; this.oh = oh; this.sB = 0; this.n = 0;
   }
   pass(P, dst, ins, set) { this.e.run(P, dst.f, dst.w, dst.h, ins, (u) => { this.gl.uniform1f(u('flip'), 0); set && set(u); }); }
   // новый кадр видео (уже в e.tRaw): пирамида, «повтор ли это прошлого кадра», частота. true — кадр настоящий новый
@@ -1353,6 +1398,8 @@ class FrameGen {
     gl.deleteSync(P.sync); this.pend = null;
     // сколько ответ шёл (с) — на столько же позже показываем кадр, чтобы промежуточные шли ровно
     if (P.defer) { const lag = Math.min(0.06, Math.max(0, (performance.now() - P.now) / 1000)); this.lagS = this.lagS ? this.lagS * 0.9 + lag * 0.1 : lag; }
+    // Второй канал не насыщается, в отличие от детектора повторов.
+    this.cut = this.dupBuf[1] >= 43;
     return this.accept(this.dupBuf[0] / 255 / 50 < 0.0015, P.stamp, P.now);
   }
   accept(dup, stamp, now) { // dup = null — не знаем (не дождались ответа): в подсчёт повторов не идёт
@@ -1396,8 +1443,13 @@ class FrameGen {
   }
   // кадр только что нарисован в slots[next]: он — новый B, считаем сдвиг между A и B
   commit() {
-    this.sB = this.nextSlot(); this.n++;
-    if (this.n < 2 || this.pa < 0) { this.flowOk = false; return; }
+    this.sB = this.nextSlot();
+    const frame = { index: this.sB, stamp: this.sb, field: null };
+    this.history.push(frame);
+    if (this.history.length > this.depth) this.history.shift();
+    this.n = this.history.length;
+    this.lastT = -1;
+    if (this.n < 2 || this.pa < 0 || this.cut || !(this.sb > this.sa) || this.sb - this.sa > 0.125) return;
     const gl = this.gl, A = this.pyr[this.pa], B = this.pyr[this.pb], lv = this.lv;
     for (let i = 3; i >= 0; i--) {
       this.pass(this.p.search, this.fl[i], [['la', A[i].t], ['lb', B[i].t], ['init', i < 3 ? this.fl[i + 1].t : A[3].t]], (u) => {
@@ -1405,13 +1457,26 @@ class FrameGen {
         gl.uniform1i(u('rad'), i === 3 ? 6 : i === 2 ? 2 : 1); gl.uniform1f(u('sub'), i === 0 ? 1 : 0);
       });
     }
-    this.pass(this.p.smooth, this.flS, [['fl', this.fl[0].t]], (u) => gl.uniform2i(u('sz'), lv[0][0], lv[0][1]));
-    this.flowOk = true; this.lastT = -1;
+    frame.field = this.fields[this.fieldIndex];
+    this.fieldIndex = (this.fieldIndex + 1) % this.fields.length;
+    this.pass(this.p.smooth, frame.field, [['fl', this.fl[0].t]], (u) => gl.uniform2i(u('sz'), lv[0][0], lv[0][1]));
+
   }
-  nextSlot() { return this.n ? 1 - this.sB : this.sB; }
+  nextSlot() { return this.n ? (this.sB + 1) % this.depth : this.sB; }
   fbFor(fresh) { return this.slots[fresh ? this.nextSlot() : this.sB].f; }
-  // показ: доля пути между A и B по часам видео (с отставанием на один кадр)
-  present(now, paused, tick = now) {
+  // Выбираем пару заново по времени показа, а не по числу прошедших тиков.
+  pairAt(time) {
+    const h = this.history;
+    let i = 0;
+    while (i + 1 < h.length && h[i].stamp < time) i++;
+    const b = h[i], a = h[Math.max(0, i - 1)], c = h[i + 1];
+    const dt = b.stamp - a.stamp;
+    let t = dt > 0 ? Math.max(0, Math.min(1, (time - a.stamp) / dt)) : 1;
+    if (!b.field || !dt) t = t < 0.5 ? 0 : 1;
+    const ratio = c && dt > 0 ? (c.stamp - b.stamp) / dt : 0;
+    return { a, b, t, ratio, next: ratio >= 0.6 && ratio <= 1.6 ? c.field : null };
+  }
+  present(now, paused, tick = now, mediaTime) {
     if (!this.n) return;
     // Один вывод на интервал 1/60 с. Сохраняем фазу при 144/165 Гц,
     // пропущенные интервалы не догоняем. Входные кадры обрабатываются независимо.
@@ -1421,19 +1486,19 @@ class FrameGen {
     }
     const slot = Math.floor((tick - this.clockStart) * FG_LIMIT / 1000 + 1e-7);
     if (slot <= this.lastSlot) return;
-    let t = 1;
-    if (!paused && this.flowOk && this.sa != null && this.sb > this.sa && this.ofs != null) {
-      // показ отстаёт на кадр видео и ещё на время ответа «повтор ли кадр» (обычно одно обновление экрана)
-      const md = this.ofs + (now / 1000 - this.lagS) * this.rate - (this.sb - this.sa);
-      t = Math.max(0, Math.min(1, (md - this.sa) / (this.sb - this.sa)));
-    }
-    if (!this.flowOk) t = 1;
-    if (Math.abs(t - this.lastT) < 1e-3 && !this.fresh) return;
-    this.lastSlot = slot;
+    const clock = Number.isFinite(mediaTime) && Math.abs(mediaTime - this.sb) < 0.3
+      ? mediaTime : this.ofs + now / 1000 * this.rate;
+    const lag = this.delay ? this.delay * this.rate : (this.sb - this.sa) + this.lagS * this.rate;
+    const target = paused || this.n < 2 ? this.sb : clock - lag;
+    const { a, b, t, ratio, next } = this.pairAt(target);
+    if (b === this.lastPair && Math.abs(t - this.lastT) < 1e-3 && !this.fresh) return;
+    this.lastSlot = slot; this.lastPair = b;
     this.lastT = t; this.fresh = false;
-    const gl = this.gl, A = this.slots[1 - this.sB], B = this.slots[this.sB];
-    this.e.run(this.p.out, null, this.ow, this.oh, [['ta', this.flowOk ? A.t : B.t], ['tb', B.t], ['fl', this.flS.t]], (u) => {
+    const gl = this.gl, A = this.slots[a.index], B = this.slots[b.index];
+    const field = b.field || this.fields[0];
+    this.e.run(this.p.out, null, this.ow, this.oh, [['ta', A.t], ['tb', B.t], ['fl', field.t], ['future', (next || field).t]], (u) => {
       gl.uniform1f(u('flip'), 0); gl.uniform2f(u('osz'), this.ow, this.oh); gl.uniform2f(u('fsz'), this.lv[0][0], this.lv[0][1]); gl.uniform1f(u('t'), t);
+      gl.uniform1f(u('checkNext'), next ? 1 : 0); gl.uniform1f(u('timeRatio'), ratio);
     });
   }
 }
@@ -2337,7 +2402,7 @@ async function lpFullscreen() {
 document.addEventListener('liquid:lpfs', () => { if (lp.open && !lp.siteFs && document.fullscreenElement !== lp.host) lp.host.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); });
 function lpAct(b) {
   const a = b.dataset.a, v = lp.v;
-  if (b.dataset.sr) { vt.sr = b.dataset.sr; toHost({ type: 'srPref', level: vt.sr, hdr: vt.srHdr }); lp.dirty = true; lpRender(); return; }
+  if (b.dataset.sr) { vt.sr = b.dataset.sr; lpLayout(); toHost({ type: 'srPref', level: vt.sr, hdr: vt.srHdr }); lp.dirty = true; lpRender(); return; }
   if (b.dataset.q) { lpSetQuality(b.dataset.q); lpMenu(false); return; }
   if (b.dataset.net) { vt.srNet = b.dataset.net; toHost({ type: 'lpPref', net: vt.srNet }); lpApplyNet(); lpMenu('q'); lpHud(vt.sr === 'off' && vt.srNet !== 'auto' ? 'Включите «До 2K» или «До 4K» для работы нейросети' : vt.srNet === 'auto' ? 'Нейросеть: авто' : 'Нейросеть: ' + (SR_NAMES[vt.srNet] || vt.srNet)); return; }
   if (b.dataset.rate) { v.playbackRate = +b.dataset.rate; vt.want.speed = +b.dataset.rate; lpMenu(false); lpRender(); return; }
@@ -2430,7 +2495,12 @@ function lpLayout() {
   Object.assign(lp.cv.style, { width: w + 'px', height: h + 'px', left: Math.round((W - w) / 2) + 'px', top: Math.round((H - h) / 2) + 'px' });
   // настоящие точки экрана: 4K-монитор с масштабом 150 % — 1,5 точки на пиксель страницы → холст 3840×2160
   const dpr = window.devicePixelRatio || 1;
-  lp.eng.size(Math.round(w * dpr), Math.round(h * dpr));
+  const [rw, rh] = vt.sr === 'max' && v.videoWidth && v.videoHeight
+    ? srTarget(vw, vh, 'max') : [Math.round(w * dpr), Math.round(h * dpr)];
+  // Не увеличиваем нагрузку для 8K: вывод ограничен размером режима 4K.
+  const limit = vt.sr === 'max' ? Math.min(1, 3840 / Math.max(rw, rh), 2160 / Math.min(rw, rh)) : 1;
+  lp.eng.size(Math.round(rw * limit), Math.round(rh * limit));
+  lp.host.dataset.lqCanvas = lp.cv.width + 'x' + lp.cv.height;
   lp.dirty = true; lpPlaceSplit();
 }
 function lpPlaceSplit() {
@@ -2440,7 +2510,7 @@ function lpPlaceSplit() {
   sp.style.left = (r.left - wr.left + r.width * lp.split) + 'px'; sp.style.top = (r.top - wr.top) + 'px'; sp.style.height = r.height + 'px'; sp.style.bottom = 'auto';
 }
 function lpRenderTime() {
-  const v = lp.v, q = (s) => lp.root.querySelector(s), d = v.duration, t = lp.seekTo ?? v.currentTime;
+  const v = lp.v, q = (s) => lp.root.querySelector(s), d = v.duration, t = lp.seekTo ?? Math.max(0, v.currentTime - (lp.fgActive ? (lp.fg.delay || 0) * v.playbackRate : 0));
   q('.time').textContent = fmtT(t) + ' / ' + fmtT(d);
   const p = isFinite(d) && d > 0 ? t / d : 0;
   q('.pl').style.width = (p * 100) + '%'; q('.knob').style.left = (p * 100) + '%';
@@ -2459,10 +2529,10 @@ function lpRender() {
   const bd = q('.badge'), out = `${lp.eng.ow}×${lp.eng.oh}`;
   const how = (SR_NAMES[lp.used] || '');
   if (vt.sr === 'off') { bd.className = 'badge off'; bd.textContent = `${v.videoWidth}×${v.videoHeight} → ${out} · Anime4K выкл`; }
-  else if (lp.used === 'down') { bd.className = 'badge off'; bd.textContent = `Видео ${v.videoWidth}×${v.videoHeight} · без увеличения · экран ${out}`; }
+  else if (lp.used === 'down') { bd.className = 'badge off'; bd.textContent = `Видео ${v.videoWidth}×${v.videoHeight} · без увеличения · холст ${out}`; }
   else if (lp.used === 'anime4k') {
     bd.className = 'badge';
-    bd.textContent = `${v.videoWidth}×${v.videoHeight} → Anime4K ${lp.eng.mw}×${lp.eng.mh} · экран ${out}${vt.srHdr ? ' · HDR' : ''}`;
+    bd.textContent = `${v.videoWidth}×${v.videoHeight} → Anime4K ${lp.eng.mw}×${lp.eng.mh} · холст ${out}${vt.srHdr ? ' · HDR' : ''}`;
   }
   else { bd.className = 'badge'; bd.textContent = `${v.videoWidth}×${v.videoHeight} → ${out} · ${how}${lp.slow ? ' (понижено: видеокарта не успевала — сеть посильнее попробую снова, когда по замеру она влезет)' : ''}${vt.srHdr ? ' · HDR' : ''}`; }
   // 60 кадров: что происходит — дорисовываем или не нужно
@@ -2471,7 +2541,7 @@ function lpRender() {
   if (vt.lpSmooth && f && !f.ok) fgt = '60 кадров: видеокарта не умеет';
   else if (vt.lpSmooth && lp.fgActive) fgt = `${fps}${f.dbl ? ' (в 60)' : ''} → до ${Math.round(Math.min(FG_LIMIT, lp.hz || FG_LIMIT))} к/с`;
   else if (vt.lpSmooth && fps && !lp.split) fgt = fps > 34 ? `${fps} к/с — дорисовка не нужна` : lp.hz && lp.hz < fps * 1.5 ? `${fps} к/с — экран ${Math.round(lp.hz)} Гц, дорисовка не нужна` : '';
-  if (fgt) bd.textContent += ' · ' + fgt;
+  if (fgt) bd.textContent += ' · ' + fgt + (lp.fgActive ? (f.delay ? ' · буфер ' + Math.round(f.delay * 1000) + ' мс' : ' · короткий буфер') : '');
   if (lp.eng.force && vt.sr !== 'off') bd.textContent += lp.eng.forceMissing ? ` · ручной режим: «${SR_NAMES[lp.eng.force] || lp.eng.force}» нет — показываю FSR` : ' · ручной режим';
   if (vt.sr !== 'off' && lp.eng.gpuMs) bd.textContent += ` · ${lp.eng.gpuMs.toFixed(1).replace('.', ',')} мс на кадр`;
   q('.spin').classList.toggle('on', v.readyState < 3 && !v.paused);
@@ -2479,8 +2549,79 @@ function lpRender() {
 }
 // кадр: рисуем, только когда у видео действительно новый кадр (VideoFrame знает его время), иначе — по времени видео.
 // С «60 кадрами» новый кадр рисуется в запас (slots), на экран выводим до 60 кадров в секунду
+// Изображение и звук задерживаются на один и тот же интервал реального времени.
+// Для потоков, DRM и чужих медиа Web Audio может выдавать тишину: не подключаемся.
+function fgDelay(v, fps, hz) {
+  if (!Number.isFinite(v.duration) || v.duration <= 0 || v.srcObject || v.mediaKeys || fps < 18 || fps > 40) return 0;
+  if (v.seekable?.length && v.seekable.start(0) > 1) return 0;
+  if (document.querySelector('.ytp-live-badge:not([disabled])')?.offsetWidth) return 0;
+  try {
+    const url = new URL(v.currentSrc);
+    if (location.origin === 'null' || url.origin !== location.origin || !['https:', 'http:', 'blob:'].includes(url.protocol)) return 0;
+  } catch { return 0; }
+  // Две длительности кадра плюс ожидание асинхронного ответа GPU.
+  return Math.min(0.135, 2 / fps + 1 / Math.max(50, hz || 60));
+}
+function lpReleaseAudio(v) {
+  const g = vt.graphs.get(v);
+  if (!g?.fgDelay) return;
+  // Удаление узла очищает и уже поставленный в очередь звук до перемотки.
+  g.fgDelay.disconnect(); g.gain.disconnect();
+  g.gain.connect(g.ctx.destination); g.fgDelay = null;
+}
+function lpAudioDelay(v, seconds) {
+  if (!seconds) { lpReleaseAudio(v); return 0; }
+  if (v.muted || !v.volume) { lpReleaseAudio(v); return seconds; }
+  let g = vt.graphs.get(v);
+  try {
+    if (!g) {
+      if (lp.audioDenied) return 0;
+      const ctx = lp.audioCtx || (lp.audioCtx = new AudioContext({ latencyHint: 'interactive' }));
+      // Не отдаём звук элемента контексту, который браузер ещё не разрешил запустить.
+      if (ctx.state !== 'running') return 0;
+      g = graph(v, ctx);
+    }
+    if (g.ctx.state !== 'running') { lpReleaseAudio(v); return 0; }
+    if (!g.fgDelay) {
+      const node = g.ctx.createDelay(0.25);
+      node.delayTime.value = Math.max(0, seconds - (g.ctx.baseLatency || 0) - (g.compOn ? 0.006 : 0));
+      node.connect(g.ctx.destination);
+      g.gain.connect(node); g.gain.disconnect(g.ctx.destination);
+      g.fgDelay = node;
+    }
+    return seconds;
+  } catch {
+    lp.audioDenied = true; lpReleaseAudio(v); return 0;
+  }
+}
+function lpResetTiming() {
+  lpReleaseAudio(lp.v);
+  if (lp.fg?.ok) lp.fg.restart(); lp.last = -1; lp.dirty = true; lp.timingKey = '';
+  lp.fgActive = false; lp.badgeDirty = true;
+  if (lp.host) lp.host.dataset.lqDelay = '0';
+}
+function lpTiming(v, fg, want) {
+  const fps = fg.fps() * (v.playbackRate || 1);
+  const key = [want, Math.round(fps), v.playbackRate, v.muted || !v.volume,
+    Number.isFinite(v.duration), vt.graphs.get(v)?.ctx.state || lp.audioCtx?.state,
+    vt.graphs.get(v)?.compOn, lp.eng.ow, lp.eng.oh, vt.sr].join('|');
+  if (key === lp.timingKey && lp.timingSrc === v.currentSrc) return;
+  lp.timingSrc = v.currentSrc;
+  if (!want && !lp.fgActive) { lp.timingKey = key; return; }
+  const requested = want ? fgDelay(v, fps, lp.hz) : 0;
+  const delay = lpAudioDelay(v, requested);
+  if (want !== lp.fgActive || delay !== fg.delay || lp.timingKey !== key) {
+    if (delay && fg.delay && Math.abs(delay - fg.delay) > 0.001) {
+      lpReleaseAudio(v); lpAudioDelay(v, delay);
+    }
+    fg.configure(delay); fg.restart(); lp.last = -1; lp.dirty = true; lp.badgeDirty = true;
+    lp.fgActive = want;
+  }
+  lp.timingKey = key;
+  lp.host.dataset.lqDelay = String(Math.round(delay * 1000));
+}
 function lpFgWanted(v, fg) {
-  if (!fg || !fg.ok || !vt.lpSmooth || lp.split || !fg.ready()) return false;
+  if (!fg || !fg.ok || !vt.lpSmooth || lp.split || v.paused || v.seeking || v.ended || document.hidden || !fg.ready()) return false;
   if (lp.fgForce) return true; // проверка в автотестах: без видеокарты экран обновляется реже, чем нужно для дорисовки
   const fps = fg.fps() * (v.playbackRate || 1);
   const d = lp.hzD; if (!fps || d.length < 30) return false;
@@ -2503,7 +2644,9 @@ function lpLoop(tick = performance.now()) {
   if (typeof VideoFrame === 'function' && !lp.noVF) {
     try { vf = new VideoFrame(v); stamp = vf.timestamp / 1e6; src = vf; } catch (e) { lp.noVF = true; }
   }
-  const fg = lp.fg, isNew = stamp !== lp.last, fgOn = !!(fg && fg.ok && vt.lpSmooth);
+  const fg = lp.fg, fgOn = !!(fg && fg.ok && vt.lpSmooth);
+  if (fg?.ok) lpTiming(v, fg, lpFgWanted(v, fg));
+  const isNew = stamp !== lp.last;
   if (!isNew && !lp.dirty && !lp.fgActive && !(fg && fg.pend)) { if (vf) vf.close(); return; }
   try {
     let fresh = false;
@@ -2526,15 +2669,14 @@ function lpLoop(tick = performance.now()) {
       }
       if (fresh) lp.dirty = true;
     }
-    const want = lpFgWanted(v, fg);
-    if (want !== lp.fgActive) { lp.fgActive = want; if (fg) fg.restart(); lp.dirty = true; lp.badgeDirty = true; }
     // кадр ждёт ответа — не рисуем его поверх прошлого (перерисовка подождёт до ответа)
     if (lp.dirty && !(fg && fg.pend && fg.pend.defer)) lpDraw(v, fresh);
-    if (lp.fgActive) fg.present(now, v.paused, tick);
+    if (lp.fgActive) fg.present(now, v.paused, tick, v.currentTime);
     if (fg && isNew && lp.frames % 10 === 0) { lp.host.dataset.lqFps = String(Math.round(fg.fps() * 10) / 10); lp.host.dataset.lqFg = lp.fgActive ? '1' : '0'; }
     if (lp.badgeDirty || (fg && lp.frames % 60 === 0 && isNew)) { lp.badgeDirty = false; lpRender(); }
     lp.eng.gpuMark();
   } catch (e) {
+    lpReleaseAudio(v);
     console.warn('[liquid] Liquid Player:', e && e.message);
     // Ошибка чтения видео не должна повторяться на каждом кадре.
     if (lp.fromFs) { lpClose(true); return; }
@@ -2582,7 +2724,7 @@ function lpKey(e) {
   else return;
   e.preventDefault(); e.stopImmediatePropagation(); lpUi();
 }
-const LP_EV = ['play', 'pause', 'volumechange', 'ratechange', 'progress', 'waiting', 'playing', 'seeked', 'durationchange'];
+const LP_EV = ['seeking', 'emptied', 'ended', 'play', 'pause', 'volumechange', 'ratechange', 'progress', 'waiting', 'playing', 'seeked', 'durationchange'];
 function lpOpen(v, fromFs) {
   if (!v || lp.open || lp.closing) return;
   if (v.mediaKeys) { toHost({ type: 'videoErr', error: 'защищённое видео (DRM) — сервис не разрешает показывать его в своём плеере' }); return; }
@@ -2593,7 +2735,7 @@ function lpOpen(v, fromFs) {
   cv.addEventListener('webglcontextlost', (e) => { if (!lp.open || lp.cv !== cv) return; e.preventDefault(); console.warn('[liquid] Liquid Player: видеокарта сбросила холст — закрываю плеер'); lpClose(); });
   try { lp.eng = new RtxEngine(lp.cv); lp.eng.player = true; } catch (e) { toHost({ type: 'videoErr', error: 'нет WebGL — Liquid Player не может рисовать видео' }); return; }
   lp.v = v; lp.open = true; lp.fromFs = !!fromFs; lp.perf = new RtxPerf(); lp.used = ''; lp.slow = false; lp.last = -1; lp.dirty = true; lp.frames = 0; lp.split = 0;
-  lp.fgActive = false; lp.fps = 0; lp.hz = 0; lp.fg = null; lp.hzD = []; lp.hzT = 0; lp.fgForce = false; delete lp.host.dataset.lqErr;
+  lp.audioDenied = false; lp.timingKey = ''; lp.fgActive = false; lp.fps = 0; lp.hz = 0; lp.fg = null; lp.hzD = []; lp.hzT = 0; lp.fgForce = false; delete lp.host.dataset.lqErr;
   try { lp.fg = new FrameGen(lp.eng); } catch (e) { console.warn('[liquid] 60 кадров недоступны:', e && e.message); }
   lp.eng.force = vt.srNet && vt.srNet !== 'auto' ? vt.srNet : null;
   lp.root.querySelector('.err').classList.remove('on');
@@ -2607,13 +2749,17 @@ function lpOpen(v, fromFs) {
   delete lp.host.dataset.lqUsed;
   lp.onEv = (e) => {
     if (e && e.type === 'seeked' && lp.eng) lp.eng.resetPrev(); // после перемотки прошлого кадра нет (сеть на два кадра)
-    if (e && (e.type === 'seeked' || e.type === 'ratechange') && lp.fg) { lp.fg.restart(); lp.dirty = true; }
+    if (e && ['pause', 'waiting', 'seeking', 'seeked', 'ratechange', 'emptied', 'ended'].includes(e.type)) {
+      lpResetTiming();
+      if (e.type === 'emptied' && lp.fg?.ok) { lp.fg.raw = []; lp.fg.dups = []; lp.fg.qf = 0; lp.fg.q0 = null; }
+    }
     // сам нажал «играть» (пробел, кнопка сайта) после «сеть не вывозит» — убираем надпись, судим заново
     if (e && e.type === 'play' && lp.netWarn) { lp.root.querySelector('.err').classList.remove('on'); lp.netWarn = false; lp.perf.reset(); }
     lpRender();
   }; lp.onTime = () => { lpRenderTime(); lpCaptions(); };
   for (const ev of LP_EV) v.addEventListener(ev, lp.onEv);
   v.addEventListener('timeupdate', lp.onTime);
+  document.addEventListener('visibilitychange', lpResetTiming);
   window.addEventListener('keydown', lpKey, true);
   lp.perfT = setInterval(() => {
     const r = lp.perf.tick(v, lp.used, lp.eng, 'video');
@@ -2641,6 +2787,10 @@ async function lpClose(keepFs) {
   if (!lp.open) return;
   const v = lp.v, siteFs = lp.siteFs, host = lp.host;
   lp.closing = true;
+  document.removeEventListener('visibilitychange', lpResetTiming);
+  lpReleaseAudio(v);
+  if (lp.audioCtx && vt.graphs.get(v)?.ctx !== lp.audioCtx) lp.audioCtx.close().catch(() => {});
+  lp.audioCtx = null;
   lp.closedAt = performance.now();
   lp.open = false; cancelAnimationFrame(lp.raf); clearInterval(lp.perfT); clearInterval(lp.capT); clearTimeout(lp.uiT);
   for (const ev of LP_EV) v.removeEventListener(ev, lp.onEv);

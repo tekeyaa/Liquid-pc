@@ -110,7 +110,8 @@ test('Liquid Player: лимит 60 относится к сумме исходн
   for (const hz of [48, 60, 75, 120, 144, 165, 240]) {
     let count = 0;
     const fg = Object.assign(Object.create(FrameGen.prototype), {
-      n: 2, slots: [{}, {}], sB: 1, flS: {}, p: {}, flowOk: true, rate: 1, lagS: 0,
+      n: 2, slots: [{}, {}], sB: 1, fields: [{}], p: {}, rate: 1, lagS: 0,
+      history: [{index: 0, stamp: 0}, {index: 1, stamp: 0.04, field: {}}],
       ofs: 0, e: { run() { count++; } },
     });
     for (let i = 0; i < hz * 10; i++) {
@@ -139,4 +140,65 @@ test('Anime4K: 2K, 4K, вертикальное видео и исходники
   assert.deepEqual(target(1080, 1920, 'max'), [2160, 3840]);
   assert.deepEqual(target(1440, 1080, 'mid'), [1920, 1440]);
   assert.deepEqual(target(3840, 2160, 'mid'), [3840, 2160]);
+});
+
+test('Кольцо кадров: выбор по времени, проверка следующего движения, склейки и перемотка', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../webview-preload.js'), 'utf8');
+  const FrameGen = require('node:vm').runInNewContext(src.slice(src.indexOf('const FG_LIMIT ='), src.indexOf('// Следит, успевает ли видеокарта')) + '\nFrameGen');
+  const fg = Object.assign(Object.create(FrameGen.prototype), { depth: 4, sB: 0 });
+  fg.restart();
+  for (let i=0; i<10; i++) {
+    fg.sb = i * 0.04; fg.pa = -1; fg.commit();
+    fg.history.at(-1).field = { id: i };
+  }
+  assert.equal(fg.history.length, 4);
+  const mid = fg.pairAt(0.30);
+  assert.ok(Math.abs(mid.t - 0.5) < 1e-6);
+  assert.equal(mid.next.id, 9);
+  fg.history[2].field = null;
+  assert.equal(fg.pairAt(0.29).t, 0);
+  assert.equal(fg.pairAt(0.31).t, 1);
+  assert.equal(fg.pairAt(0.26).next, null);
+  fg.restart();
+  assert.equal(fg.history.length, 0);
+  assert.equal(fg.lastStamp, null);
+});
+
+test('Компенсация звука: частота, трансляции, DRM и чужие источники', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../webview-preload.js'), 'utf8');
+  const delay = require('node:vm').runInNewContext(src.slice(src.indexOf('function fgDelay('), src.indexOf('function lpReleaseAudio(')) + '\nfgDelay',
+    { URL, location: { origin: 'https://example.org' }, document: { querySelector: () => null } });
+  const v = { currentSrc: 'blob:https://example.org/id', duration: 100 };
+  for (const fps of [24, 25, 30]) assert.ok(Math.abs(delay(v, fps, 120) - (2/fps + 1/120)) < 1e-6);
+  for (const patch of [{ duration: Infinity }, { mediaKeys: {} }, { srcObject: {} }, { currentSrc: 'https://other.example/video' }, { seekable: { length: 1, start: () => 400 } }])
+    assert.equal(delay({ ...v, ...patch }, 25, 120), 0);
+  assert.equal(delay(v, 60, 120), 0);
+});
+
+test('Liquid Player сохраняет холст 4K для Full HD на экране 1440p', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../webview-preload.js'), 'utf8');
+  const cv = { style: {} }, vt = { sr: 'max' };
+  const lp = { open: true, v: { videoWidth: 1920, videoHeight: 1080 }, cv,
+    wrap: { clientWidth: 2560, clientHeight: 1440 }, host: { dataset: {} },
+    eng: { size(w, h) { cv.width = w; cv.height = h; } } };
+  const layout = require('node:vm').runInNewContext(
+    src.slice(src.indexOf('function srTarget('), src.indexOf('class RtxEngine')) +
+    src.slice(src.indexOf('function lpLayout()'), src.indexOf('function lpPlaceSplit()')) + '\nlpLayout',
+    { lp, vt, window: { devicePixelRatio: 1 }, lpPlaceSplit() {} });
+  layout();
+  assert.deepEqual([cv.width, cv.height], [3840, 2160]);
+  assert.deepEqual([cv.style.width, cv.style.height], ['2560px', '1440px']);
+  vt.sr = 'off';
+  layout();
+  assert.deepEqual([cv.width, cv.height], [2560, 1440]);
+});
+
+test('YouTube ограничивает скрипты фильтров только на своём домене', () => {
+  const { AdBlock } = require('../main/adblock');
+  const scripts = ['run([`unsafe`])', 'run([`ytInitialPlayerResponse.adSlots`])'];
+  const ctx = { scripts: true, activeFor: () => true, parseUrl: url => new URL(url),
+    blocker: { getCosmeticsFilters: () => ({ scripts }) } };
+  const select = url => AdBlock.prototype.scriptsFor.call(ctx, url);
+  assert.deepEqual(select('https://www.youtube.com/'), [scripts[1]]);
+  assert.deepEqual(select('https://notyoutube.com/'), scripts);
 });

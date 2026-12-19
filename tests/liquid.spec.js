@@ -262,6 +262,7 @@ test('Liquid Player: свой плеер на весь экран рисует �
     // включаем дорисовку принудительно (здесь экран обновляется редко) — кадры идут, ошибок нет
     await inTab(`document.dispatchEvent(new CustomEvent('liquid:fgtest'))`);
     await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqFg`), { timeout: 60_000 }).toBe('1'); // без видеокарты шейдеры поиска сдвига собираются долго
+    await expect.poll(() => inTab(`+document.querySelector('lq-player').dataset.lqDelay`), { timeout: 15000 }).toBeGreaterThan(50);
     const f0 = await inTab(`document.getElementById('v').currentTime`);
     await win.waitForTimeout(1500);
     expect(await inTab(`document.getElementById('v').currentTime`)).not.toBe(f0);
@@ -283,6 +284,15 @@ test('Liquid Player: свой плеер на весь экран рисует �
   await expect.poll(() => inTab(`document.getElementById('v').paused`)).toBe(true);
   await inTab(`window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }))`);
   await expect.poll(() => inTab(`document.getElementById('v').paused`)).toBe(false);
+  if (caps.fbf) {
+    await inTab(`(() => { const v=document.getElementById('v'); v.playbackRate=1.25; v.currentTime=0.25; })()`);
+    await expect.poll(() => inTab(`!document.getElementById('v').seeking && document.getElementById('v').currentTime > 0.3`)).toBe(true);
+    await inTab(`document.getElementById('v').playbackRate = 1`);
+    await expect.poll(() => inTab(`+document.querySelector('lq-player').dataset.lqDelay`)).toBeGreaterThan(50);
+    await inTab(`document.getElementById('v').pause()`);
+    await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqDelay`)).toBe('0');
+    await inTab(`document.getElementById('v').play()`);
+  }
   // выход из полного экрана оставляет плеер в окне, Esc закрывает
   await inTab(`document.exitFullscreen()`);
   await expect.poll(() => inTab(`!!document.fullscreenElement`)).toBe(false);
