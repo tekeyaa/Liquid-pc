@@ -663,7 +663,7 @@ function videoCmd(m) {
 // ---------- 7. Anime4K CNN ×2 S. При нехватке ресурсов используем FSR без нейросети.
 //  0) AMD FSR 1 EASU (MIT) — без WebGL2 или на слабой видеокарте.
 // Затем — резкость RCAS (FSR 1.0.2, MIT): не выходит за цвета соседей (нет ореолов) и слабее на шуме (нет ряби),
-// HDR-цвет и дизеринг против полос. «Чисто» — почти без добавочной резкости, «Чётко» — сильнее.
+// HDR-цвет и дизеринг против полос. Обработка до 2K или 4K.
 // Движок общий: им рисуют и слой поверх плеера сайта, и Liquid Player (раздел 10).
 vt.sr = 'off'; vt.srHdr = false; vt.barOn = true; vt.remember = false; vt.lpAuto = true; vt.lpSmooth = true; vt.srNet = 'auto';
 const SR_VS = `attribute vec2 p; uniform float flip; varying vec2 uv; void main(){ uv = p * 0.5 + 0.5; if (flip > 0.5) uv.y = 1.0 - uv.y; gl_Position = vec4(p, 0.0, 1.0); }`;
@@ -883,6 +883,17 @@ const SR_NAMES = { anime4k: 'Anime4K CNN ×2 S', fsr: 'FSR', down: 'уменьш
 const SR_SHARP_K = { anime4k: { mid: 0.15, max: 0.45 }, fsr: { mid: 0.4, max: 0.7 } };
 // Движок Anime4K: один WebGL2-контекст на своём холсте, рисует кадр видео в размер холста.
 // Им пользуются и слой поверх плеера сайта, и Liquid Player.
+// Разрешение сборки кадра отдельно от холста и буферов генерации кадров.
+// Для портретного видео меняем стороны местами. Модель выдаёт поправки ×2,
+// шейдер compose масштабирует результат до целевого размера, сохраняя пропорции.
+function srTarget(w, h, level) {
+  if (level === 'off') return [w, h];
+  const long = level === 'max' ? 3840 : 2560, short = level === 'max' ? 2160 : 1440;
+  const scale = Math.min(long / Math.max(w, h), short / Math.min(w, h));
+  if (scale <= 1) return [w, h];
+  return [Math.max(2, Math.round(w * scale)), Math.max(2, Math.round(h * scale))];
+}
+
 class RtxEngine {
   constructor(canvas) {
     this.c = canvas;
@@ -937,11 +948,17 @@ class RtxEngine {
     if (ow === this.ow && oh === this.oh) return;
     const gl = this.gl;
     this.ow = this.c.width = Math.max(2, ow); this.oh = this.c.height = Math.max(2, oh);
+    this.midSize(this.ow, this.oh);
+  }
+  midSize(w, h) {
+    this.mem.out = (2 * this.ow * this.oh + w * h) * 4;
+    if (this.mw === w && this.mh === h) return;
+    const gl = this.gl;
+    this.mw = w; this.mh = h;
     gl.bindTexture(gl.TEXTURE_2D, this.tMid);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.ow, this.oh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.tMid, 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.mem.out = this.ow * this.oh * 4 * 3; // промежуточный кадр + холст (два буфера)
   }
   // сколько видеопамяти занято (оценка, МБ)
   vram() { return Math.round(this.memBytes() / 1048576); }
@@ -1054,7 +1071,7 @@ class RtxEngine {
     if (t2) B.hi ^= 1;
     this.prevKey = key;
     if (this.cfl) this.run(N.cfl, B.fbCf, vw, vh, [['src', this.tSrc]], (u) => { gl.uniform1f(u('flip'), 0); gl.uniform2i(u('sz'), vw, vh); gl.uniform1f(u('eps'), this.cfEps); });
-    this.run(N.compose, this.fb, this.ow, this.oh, [['src', this.tSrc], ['hr', hrNow], ['cf', B.tCf]], (u) => {
+    this.run(N.compose, this.fb, this.mw, this.mh, [['src', this.tSrc], ['hr', hrNow], ['cf', B.tCf]], (u) => {
       gl.uniform1f(u('flip'), 1); gl.uniform2f(u('hsz'), vw * 2, vh * 2); gl.uniform4f(u('crop'), k[0], k[1], k[2], k[3]); gl.uniform1f(u('cfl'), this.cfl);
     });
   }
@@ -1140,9 +1157,16 @@ class RtxEngine {
     // экрана — как снятое в большем разрешении. Только если готова нейросеть; иначе — как раньше, просто показываем
     const same = vw * k[2] >= this.ow * 0.97 && vh * k[3] >= this.oh * 0.97 || vw * k[2] > this.ow * 1.05 || vh * k[3] > this.oh * 1.05;
     const huge = vw * k[2] > this.ow * 1.6 || vh * k[3] > this.oh * 1.6;
-    let M = huge || level === 'off' ? null : this.pick(level, content);
+    const [tw, th] = srTarget(vw, vh, level);
+    const atLimit = !this.imageMode && tw === vw && th === vh;
+    let M = (huge && !this.player) || level === 'off' || atLimit ? null : this.pick(level, content);
     if (same && !(M && M.layers)) M = null;
     const down = same && !M;
+    // При выключенной сети и в запасном режиме не расходуем память на 4K.
+    if (M && !this.imageMode) {
+      const w = Math.max(2, Math.round(tw * k[2])), h = Math.max(2, Math.round(th * k[3]));
+      this.midSize(this.player ? w : Math.min(w, this.ow), this.player ? h : Math.min(h, this.oh));
+    } else this.midSize(this.ow, this.oh);
     this.clean = same && !!M;
     if (M && M.layers) {
       this.drawNet(M, vw, vh, k);
@@ -1155,7 +1179,7 @@ class RtxEngine {
     this.used = level === 'off' ? 'off' : M ? M.name : down ? 'down' : 'fsr';
     const sk = M ? SR_SHARP_K.anime4k : SR_SHARP_K.fsr;
     this.run(this.pRcas, this.outFb || null, this.ow, this.oh, [['t', this.tMid], ['raw', this.tRaw]], (u) => {
-      gl.uniform2f(u('dst'), this.ow, this.oh); gl.uniform1f(u('flip'), 0);
+      gl.uniform2f(u('dst'), this.mw, this.mh); gl.uniform1f(u('flip'), 0);
       gl.uniform1f(u('sharp'), down || level === 'off' ? 0 : (sk[level] ?? sk.mid) * (this.sharpMul ?? 1));
       gl.uniform1f(u('hdr'), hdr ? 1 : 0); gl.uniform1f(u('split'), split || 0); gl.uniform4f(u('crop'), k[0], k[1], k[2], k[3]);
     });
@@ -1732,7 +1756,7 @@ function srSync() {
     const big = v.offsetWidth >= 240;
     let r = vt.srMap.get(v);
     // видео сейчас в Liquid Player — второй слой Anime4K под ним не нужен: раньше он создавался заново при каждой
-    // смене настроек (HDR, Чисто/Чётко), и видеокарта считала нейросеть дважды — отсюда «захлёбывается с HDR»
+    // смене настроек (HDR, 2K/4K), и видеокарта считала нейросеть дважды — отсюда «захлёбывается с HDR»
     if (lp.open && lp.v === v) { if (r) r.destroy(); continue; }
     if (vt.sr === 'off' || !big) { if (r) r.destroy(); if (vt.lite.has(v)) applyFilter(v); continue; }
     // защищённое видео (DRM: кинотеатры, платные сервисы) видеокарте не отдаётся, а фильтры могут его зачернить
@@ -1781,7 +1805,7 @@ async function imgEnhance(img, src) {
     if (w < 16 || h < 16) return false;
     const k = Math.min(2, Math.sqrt((3840 * 2160) / (w * h)));
     if (k < 1.2) return false; // уже большая — увеличивать незачем
-    if (!imgSr.eng) { imgSr.eng = new RtxEngine(document.createElement('canvas')); imgSr.eng.sharpMul = 0; } // на картинках доводка резкости только мешает (проверено на JPEG)
+    if (!imgSr.eng) { imgSr.eng = new RtxEngine(document.createElement('canvas')); imgSr.eng.imageMode = true; imgSr.eng.sharpMul = 0; } // на картинках доводка резкости только мешает (проверено на JPEG)
     const E = imgSr.eng;
     E.size(Math.round(w * k), Math.round(h * k));
     // ждём, пока соберётся шейдер нейросети (первый раз — секунда-другая), но не дольше 15 с
@@ -1874,7 +1898,7 @@ function barBuild() {
       <button data-a="mute" title="Громкость (Alt+колесо)">${IC.vol}</button><input type="range" data-r="vol" min="0" max="100" step="5"><span class="val" data-v="vol">100%</span>
     </div>
     <div class="row">
-      <button class="sr" data-a="sr" title="Anime4K на плеере сайта: нейросеть убирает сжатие и увеличивает до разрешения экрана. Нажимай: выкл → чисто → чётко">${IC.sr}Чёткость <i data-v="sr"></i></button>
+      <button class="sr" data-a="sr" title="Anime4K на плеере сайта: не улучшать → до 2K → до 4K">${IC.sr}Чёткость <i data-v="sr"></i></button>
       <button data-a="hdr" title="HDR-цвет">HDR</button><span class="grow"></span>
       <button data-a="player" class="lp" title="Liquid Player: смотреть на весь экран в своём плеере с Anime4K (Alt+Enter)">${IC.play}Плеер</button>
     </div>
@@ -1941,7 +1965,7 @@ function barRender() {
   const vol = Math.round(getVolume(v) * 100);
   q('[data-r="vol"]').value = vol; q('[data-v="vol"]').textContent = vol + '%';
   const sr = q('[data-a="sr"]'); sr.classList.toggle('on', vt.sr !== 'off');
-  q('[data-v="sr"]').textContent = vt.sr === 'off' ? '' : vt.sr === 'mid' ? 'чисто' : 'чётко';
+  q('[data-v="sr"]').textContent = vt.sr === 'off' ? '' : vt.sr === 'mid' ? 'до 2K' : 'до 4K';
   q('[data-a="hdr"]').classList.toggle('on', vt.srHdr);
   const st = q('[data-v="st"]'), r = vt.srMap.get(v);
   const WHY = { cors: 'сайт не даёт обработать своё видео', gpu: 'видеокарта не отдала кадр', stall: 'кадры перестали обновляться', nogl: 'нет WebGL', small: 'видео слишком маленькое' };
@@ -2234,8 +2258,8 @@ function lpBuild() {
         <button data-a="back" title="Назад 10 с (←)">${LPI.back}</button><button data-a="fwd" title="Вперёд 10 с (→)">${LPI.fwd}</button>
         <button data-a="mute" title="Звук (M)">${LPI.vol}</button><input type="range" data-r="vol" min="0" max="100" step="5">
         <span class="time"></span><span class="grow"></span>
-        <span class="seg" title="Anime4K: Выкл — как в обычном плеере; Чисто — нейросеть убирает сжатие и восстанавливает детали; Чётко — плюс резкость">
-          <button data-sr="off">Выкл</button><button data-sr="mid">Чисто</button><button data-sr="max">Чётко</button></span>
+        <span class="seg" title="Anime4K · 2K до 2560×1440, 4K до 3840×2160. Размер экрана не меняется.">
+          <button data-sr="off">Не улучшать</button><button data-sr="mid">До 2K</button><button data-sr="max">До 4K</button></span>
         <button data-a="fg" class="acc" title="60 кадров: дорисовывать промежуточные кадры у видео 24/25/30 кадров (у 50/60 — не нужно)">60</button>
         <button data-a="hdr" class="acc" title="HDR-цвет">HDR</button>
         <button data-a="cmp" class="acc" title="Сравнить: слева как было, справа Anime4K (C)">${LPI.cmp}</button>
@@ -2315,7 +2339,7 @@ function lpAct(b) {
   const a = b.dataset.a, v = lp.v;
   if (b.dataset.sr) { vt.sr = b.dataset.sr; toHost({ type: 'srPref', level: vt.sr, hdr: vt.srHdr }); lp.dirty = true; lpRender(); return; }
   if (b.dataset.q) { lpSetQuality(b.dataset.q); lpMenu(false); return; }
-  if (b.dataset.net) { vt.srNet = b.dataset.net; toHost({ type: 'lpPref', net: vt.srNet }); lpApplyNet(); lpMenu('q'); lpHud(vt.sr === 'off' && vt.srNet !== 'auto' ? 'Включите «Чисто» или «Чётко» для работы нейросети' : vt.srNet === 'auto' ? 'Нейросеть: авто' : 'Нейросеть: ' + (SR_NAMES[vt.srNet] || vt.srNet)); return; }
+  if (b.dataset.net) { vt.srNet = b.dataset.net; toHost({ type: 'lpPref', net: vt.srNet }); lpApplyNet(); lpMenu('q'); lpHud(vt.sr === 'off' && vt.srNet !== 'auto' ? 'Включите «До 2K» или «До 4K» для работы нейросети' : vt.srNet === 'auto' ? 'Нейросеть: авто' : 'Нейросеть: ' + (SR_NAMES[vt.srNet] || vt.srNet)); return; }
   if (b.dataset.rate) { v.playbackRate = +b.dataset.rate; vt.want.speed = +b.dataset.rate; lpMenu(false); lpRender(); return; }
   if (a === 'close') lpClose();
   else if (a === 'play') lpToggle();
@@ -2435,8 +2459,11 @@ function lpRender() {
   const bd = q('.badge'), out = `${lp.eng.ow}×${lp.eng.oh}`;
   const how = (SR_NAMES[lp.used] || '');
   if (vt.sr === 'off') { bd.className = 'badge off'; bd.textContent = `${v.videoWidth}×${v.videoHeight} → ${out} · Anime4K выкл`; }
-  else if (lp.used === 'down') { bd.className = 'badge off'; bd.textContent = `Видео ${v.videoWidth}×${v.videoHeight} — уже не меньше экрана, показываю как есть`; }
-  else if (lp.eng.clean) { bd.className = 'badge'; bd.textContent = `${v.videoWidth}×${v.videoHeight} · очистка (${how}): кадр ×2 и обратно до экрана${lp.slow ? ' (понижено: видеокарта не успевала — сеть посильнее попробую снова, когда по замеру она влезет)' : ''}${vt.srHdr ? ' · HDR' : ''}`; }
+  else if (lp.used === 'down') { bd.className = 'badge off'; bd.textContent = `Видео ${v.videoWidth}×${v.videoHeight} · без увеличения · экран ${out}`; }
+  else if (lp.used === 'anime4k') {
+    bd.className = 'badge';
+    bd.textContent = `${v.videoWidth}×${v.videoHeight} → Anime4K ${lp.eng.mw}×${lp.eng.mh} · экран ${out}${vt.srHdr ? ' · HDR' : ''}`;
+  }
   else { bd.className = 'badge'; bd.textContent = `${v.videoWidth}×${v.videoHeight} → ${out} · ${how}${lp.slow ? ' (понижено: видеокарта не успевала — сеть посильнее попробую снова, когда по замеру она влезет)' : ''}${vt.srHdr ? ' · HDR' : ''}`; }
   // 60 кадров: что происходит — дорисовываем или не нужно
   const f = lp.fg, fps = lp.fps ? Math.round(lp.fps) : 0;
@@ -2521,13 +2548,14 @@ function lpLoop(tick = performance.now()) {
 function lpDraw(v, fresh) {
   const fg = lp.fg; lp.dirty = false;
   if (lp.fgActive) { fg.ensureOut(lp.eng.ow, lp.eng.oh); lp.eng.outFb = fg.fbFor(fresh); } else lp.eng.outFb = null;
-  const was = lp.used;
+  const was = lp.used, prevWidth = lp.eng.mw, prevHeight = lp.eng.mh;
   lp.used = lp.eng.draw(null, v.videoWidth, v.videoHeight, [0, 0, 1, 1], vt.sr, vt.srHdr, lp.split, 'video');
   lp.eng.outFb = null;
   if (lp.fgActive) { if (fresh) fg.commit(); fg.fresh = true; }
   lp.frames++;
   lp.host.dataset.lqUsed = lp.used;
-  if (was !== lp.used) lp.badgeDirty = true;
+  if (was !== lp.used || prevWidth !== lp.eng.mw || prevHeight !== lp.eng.mh) lp.badgeDirty = true;
+  lp.host.dataset.lqRender = lp.eng.mw + 'x' + lp.eng.mh;
 }
 // ручной выбор сети: движку — какую рисовать, автоматике — не трогать; предупреждение «не вывозит» снимаем
 function lpApplyNet() {
@@ -2563,7 +2591,7 @@ function lpOpen(v, fromFs) {
   const cv = document.createElement('canvas'); lp.cv.replaceWith(cv); lp.cv = cv;
   // холст плеера сброшен видеокартой — не оставляем белый экран: закрываем плеер, остаётся видео сайта
   cv.addEventListener('webglcontextlost', (e) => { if (!lp.open || lp.cv !== cv) return; e.preventDefault(); console.warn('[liquid] Liquid Player: видеокарта сбросила холст — закрываю плеер'); lpClose(); });
-  try { lp.eng = new RtxEngine(lp.cv); } catch (e) { toHost({ type: 'videoErr', error: 'нет WebGL — Liquid Player не может рисовать видео' }); return; }
+  try { lp.eng = new RtxEngine(lp.cv); lp.eng.player = true; } catch (e) { toHost({ type: 'videoErr', error: 'нет WebGL — Liquid Player не может рисовать видео' }); return; }
   lp.v = v; lp.open = true; lp.fromFs = !!fromFs; lp.perf = new RtxPerf(); lp.used = ''; lp.slow = false; lp.last = -1; lp.dirty = true; lp.frames = 0; lp.split = 0;
   lp.fgActive = false; lp.fps = 0; lp.hz = 0; lp.fg = null; lp.hzD = []; lp.hzT = 0; lp.fgForce = false; delete lp.host.dataset.lqErr;
   try { lp.fg = new FrameGen(lp.eng); } catch (e) { console.warn('[liquid] 60 кадров недоступны:', e && e.message); }

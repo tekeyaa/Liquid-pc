@@ -129,3 +129,14 @@ test('Liquid Player: лимит 60 относится к сумме исходн
     assert.equal(count, before + 1, 'без серии кадров после долгой паузы');
   }
 });
+
+test('Anime4K: 2K, 4K, вертикальное видео и исходники выше лимита', () => {
+  const script = fs.readFileSync(path.join(__dirname, '../webview-preload.js'), 'utf8');
+  const target = Function(script.match(/function srTarget\([\s\S]*?\n\}/)[0] + '; return srTarget;')();
+  assert.deepEqual(target(1920, 1080, 'off'), [1920, 1080]);
+  assert.deepEqual(target(1920, 1080, 'mid'), [2560, 1440]);
+  assert.deepEqual(target(1920, 1080, 'max'), [3840, 2160]);
+  assert.deepEqual(target(1080, 1920, 'max'), [2160, 3840]);
+  assert.deepEqual(target(1440, 1080, 'mid'), [1920, 1440]);
+  assert.deepEqual(target(3840, 2160, 'mid'), [3840, 2160]);
+});

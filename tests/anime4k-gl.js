@@ -36,6 +36,19 @@ const section = src.slice(src.indexOf('const SR_VS = `'), src.indexOf('// ------
         E.force = 'fsr';
         results.push({ used, amplitude, fallback: draw(), error: gl.getError() });
       }
+      // Настоящие WebGL-буферы Liquid Player, без изменения размера экрана.
+      E.player = true;
+      E.force = 'anime4k';
+      E.size(320, 180);
+      frame.width = 160; frame.height = 90;
+      for (const [mode, width, height] of [['mid', 2560, 1440], ['max', 3840, 2160], ['off', 320, 180]]) {
+        const used = E.draw(frame, 160, 90, [0,0,1,1], mode, false, 0, 'anime');
+        gl.bindFramebuffer(gl.FRAMEBUFFER, E.fb);
+        if (E.mw !== width || E.mh !== height || E.ow !== 320 || E.oh !== 180 ||
+            used !== (mode === 'off' ? 'off' : 'anime4k') || gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE || gl.getError()) {
+          throw Error('Incorrect processing resolution: ' + mode + ' ' + E.mw + 'x' + E.mh);
+        }
+      }
       E.destroy();
       return results;
     });
