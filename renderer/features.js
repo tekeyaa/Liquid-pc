@@ -276,9 +276,10 @@
     btn.classList.toggle('active', act.length > 0);
     const tot = act.reduce((a, d) => a + (d.total || 0), 0);
     const got = act.reduce((a, d) => a + (d.received || 0), 0);
-    const p = tot ? got / tot : 0.15;
+    const known = tot > 0 && act.every(d => d.total > 0);
+    const p = known ? Math.max(0, Math.min(1, got / tot)) : 0.15;
     btn.querySelector('.ring').style.strokeDashoffset = String(100.5 * (1 - p));
-    btn.title = act.length ? `Загрузки: ${act.length} · ${Math.round(p * 100)}%` : 'Загрузки';
+    btn.title = act.length ? `Загрузки: ${act.length}` + (known ? ` · ${Math.round(p * 100)}%` : '') : 'Загрузки';
   }
   $('#dlBtn').onclick = () => window.openLibrary('downloads');
   if (dlHist.length) $('#dlBtn').classList.add('show');
@@ -330,7 +331,7 @@
       const ids = new Set(live.map((d) => d.path));
       const all = [...live, ...dlHist.filter((d) => !ids.has(d.path))];
       html = all.map((d) => {
-        const p = d.total ? Math.round(d.received / d.total * 100) : 0;
+        const p = d.percent ?? -1;
         const prog = d.state === 'progressing';
         let meta = '';
         if (prog) meta = `${fmtSize(d.received)}${d.total ? ' из ' + fmtSize(d.total) : ''}${d.paused ? ' · на паузе' : d.speed ? ' · ' + fmtSize(d.speed) + '/с' : ''}`;
@@ -342,7 +343,7 @@
           : d.state === 'completed' ? `<button data-open="${esc(d.path)}">Открыть</button><button data-show="${esc(d.path)}">Показать в папке</button>` : '';
         return `<div class="li dl"><div class="dl-top"><img src="${esc(favUrl(d.url))}"><div class="dl-name" title="${esc(d.path)}">${esc(d.name)}</div></div>
           <div class="dl-meta ${d.danger && d.state === 'completed' ? 'warn' : ''}">${d.danger && d.state === 'completed' ? '⚠ Программа — запускай, только если доверяешь сайту · ' : ''}${meta}</div>
-          ${prog ? `<div class="dl-bar"><i style="width:${d.total ? p : 30}%"></i></div>` : ''}
+          ${prog ? `<div class="dl-bar"><i style="width:${p >= 0 ? p : 30}%"></i></div>` : ''}
           ${acts && (live1 || !prog) ? `<div class="dl-act">${acts}</div>` : ''}</div>`;
       }).join('') || '<div class="lib-empty">Загрузок пока нет</div>';
     }

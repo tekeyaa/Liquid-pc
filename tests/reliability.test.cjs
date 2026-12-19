@@ -262,3 +262,54 @@ test('Rust and fallback select identical tabs across mixed processes', () => {
     assert.deepEqual(memoryPlan(tabs, request), memoryPlan(tabs, request, null));
   }
 });
+
+test('Rust and fallback: icons, cache TTL, screenshots, downloads, mini window', () => {
+  const {createTools} = require('../main/browser-tools');
+  for (const tools of [createTools(), createTools(null)]) {
+    assert.equal(tools.iconSize('32x32 192X192 512x16 any', 96), 192);
+    assert.equal(tools.iconSize('0x0 12bad 300x 65536x65536', 96), 96);
+    assert.equal(tools.iconSize('x'.repeat(5000), 32), 32);
+    const list = tools.icons([{url:'https://a',size:32},{url:'https://b',size:180},
+      {url:'https://a',size:192},{url:'file:///private',size:192}]);
+    assert.deepEqual(list.map(i=>i.size),[192,180]);
+    assert.equal(tools.iconFresh(0,true,14*864e5-1),true);
+    assert.equal(tools.iconFresh(0,true,14*864e5),false);
+    assert.equal(tools.iconFresh(0,false,864e5),false);
+    assert.equal(tools.iconFresh(100,false,99),false);
+    const shot = tools.capture({width:5000,height:30333});
+    assert.equal(shot.cut,true);
+    assert.equal(shot.width,4000);
+    assert.equal(shot.clips.length,8);
+    assert.equal(shot.clips.at(-1).height,2000);
+    assert.equal(tools.capture({width:3.1,height:4000.1}).clips[1].height,1);
+    assert.throws(()=>tools.capture({width:NaN,height:1}));
+    assert.equal(tools.speed(1500,500),3000);
+    assert.equal(tools.speed(-1,500),0);
+    assert.equal(tools.speed(1,0),0);
+    assert.equal(tools.percent(1,0),-1);
+    assert.equal(tools.percent(3,2),100);
+    assert.equal(tools.percent(1,8),13);
+    assert.equal(tools.opacity(0.1),0.3);
+    assert.equal(tools.opacity(2),1);
+  }
+});
+
+test('Rust translation batches preserve order, repeated lines and encoded lengths', async () => {
+  const {chunk,translateBatch} = require('../main/translate');
+  const input = Array.from({length:200}, (_,i) => 'Я🎥'.repeat(i % 110));
+  for (const [chars,items,measure] of [[1800,120,t=>encodeURIComponent(t).length],
+    [1800,60,t=>encodeURIComponent(t).length+3],[9000,100,t=>t.length]]) {
+    const result = chunk(input,chars,items,measure);
+    assert.deepEqual(result,chunk(input,chars,items,measure,null));
+    assert.deepEqual(result.flat(),input.map((_,i)=>i));
+  }
+  let requests = 0;
+  const fetchFn = async url => {
+    requests++;
+    assert.equal(new URL(url).searchParams.get('q'),'one\ntwo');
+    return {ok:true,json:async()=>[[['один\nдва']]]};
+  };
+  assert.deepEqual(await translateBatch(fetchFn,['one','two','one']),['один','два','один']);
+  assert.deepEqual(await translateBatch(fetchFn,['two','one']),['два','один']);
+  assert.equal(requests,1);
+});

@@ -496,6 +496,18 @@ test('превью вкладки: снимок страницы делаетс�
   await expect.poll(() => win.evaluate(() => (active.thumb || '').slice(0, 23)), { timeout: 15_000 }).toBe('data:image/jpeg;base64,');
 });
 
+test('Rust: снимок длинной страницы разбит без пропусков', async () => {
+  await openUrl(`${base}/article.html?capture=1`);
+  await inTab("document.body.style.minHeight = '4300px'");
+  const shot = await win.evaluate(async () => {
+    const r = await L.shot.full(active.wcId);
+    return { ok: r.ok, height: r.height, tiles: r.tiles?.map(t => [t.y, t.h, t.data.startsWith('iVBOR')]) };
+  });
+  expect(shot.ok).toBe(true);
+  expect(shot.height).toBeGreaterThanOrEqual(4300);
+  expect(shot.tiles).toEqual([[0, 4000, true], [4000, shot.height - 4000, true]]);
+});
+
 test('Ctrl+K (и с русской раскладкой): командная строка закрывает вкладки по слову', async () => {
   await win.locator('#newTab').click();
   await openUrl(`${base}/article.html`);

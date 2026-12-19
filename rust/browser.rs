@@ -112,3 +112,102 @@ pub extern "C" fn finish_plan(limit: f64) -> f64 {
 pub extern "C" fn next_tab() -> u32 {
     PLANNER.with(|p| p.borrow_mut().selected.pop().unwrap_or(0))
 }
+
+// HTML link sizes and manifest icons use the same ASCII grammar.
+thread_local! {
+    static SIZES: RefCell<[u8; 4096]> = const { RefCell::new([0; 4096]) };
+}
+
+#[no_mangle]
+pub extern "C" fn sizes_buffer() -> *mut u8 {
+    SIZES.with(|buf| buf.borrow_mut().as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn icon_size(len: usize, fallback: u32) -> u32 {
+    SIZES.with(|buf| {
+        let bytes = buf.borrow();
+        let Some(input) = bytes.get(..len).and_then(|b| std::str::from_utf8(b).ok()) else {
+            return fallback;
+        };
+        input.split_ascii_whitespace().filter_map(|token| {
+            let (w,h) = token.split_once(['x','X'])?;
+            let w = w.parse::<u32>().ok()?;
+            let h = h.parse::<u32>().ok()?;
+            let side = w.min(h);
+            (side > 0 && side <= 65535).then_some(side)
+        }).max().unwrap_or(fallback)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn icon_rank(side: u32) -> u32 {
+    side.min(512).abs_diff(192)
+}
+
+#[no_mangle]
+pub extern "C" fn icon_fresh(age_ms: f64, found: bool) -> bool {
+    let days = if found { 14.0 } else { 1.0 };
+    age_ms >= 0.0 && age_ms < days * 86_400_000.0
+}
+
+#[no_mangle]
+pub extern "C" fn download_speed(bytes: f64, elapsed_ms: f64) -> f64 {
+    if bytes.is_finite() && bytes > 0.0 && elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+        bytes * 1000.0 / elapsed_ms
+    } else { 0.0 }
+}
+
+#[no_mangle]
+pub extern "C" fn download_percent(received: f64, total: f64) -> i32 {
+    if !total.is_finite() || total <= 0.0 || !received.is_finite() { return -1; }
+    (received / total * 100.0).round().clamp(0.0, 100.0) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn capture_extent(value: f64, vertical: bool) -> u32 {
+    if !value.is_finite() || value <= 0.0 { return 0; }
+    value.ceil().min(if vertical { 30000.0 } else { 4000.0 }) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn tile_height(height: u32, y: u32) -> u32 {
+    height.saturating_sub(y).min(4000)
+}
+
+#[no_mangle]
+pub extern "C" fn mini_opacity(value: f64) -> f64 {
+    if value.is_finite() { value.clamp(0.3, 1.0) } else { 1.0 }
+}
+
+// The IPC entry point accepts up to 200 lines. No page text crosses this ABI.
+thread_local! {
+    static LENGTHS: RefCell<[u32; 200]> = const { RefCell::new([0; 200]) };
+}
+
+#[no_mangle]
+pub extern "C" fn lengths_buffer() -> *mut u32 {
+    LENGTHS.with(|buf| buf.borrow_mut().as_mut_ptr())
+}
+
+// Replace lengths with exclusive batch ends. Keep an oversized line intact.
+#[no_mangle]
+pub extern "C" fn translation_batches(count: usize, budget: u32, max_items: usize) -> usize {
+    if count == 0 || count > 200 || max_items == 0 { return 0; }
+    LENGTHS.with(|buf| {
+        let mut lengths = buf.borrow_mut();
+        let (mut first, mut batches, mut used) = (0, 0, 0_u64);
+        for i in 0..count {
+            let length = u64::from(lengths[i]);
+            if i > first && (used + length > u64::from(budget) || i - first >= max_items) {
+                lengths[batches] = i as u32;
+                batches += 1;
+                first = i;
+                used = 0;
+            }
+            used += length + 3;
+        }
+        lengths[batches] = count as u32;
+        batches + 1
+    })
+}

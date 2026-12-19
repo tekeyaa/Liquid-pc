@@ -1,13 +1,35 @@
+const { core } = require('./browser-core');
 // Перевод текста страниц. Три движка по очереди: если один не отвечает (бывает, что Google режут),
 // берём следующий. Тот, что сработал, запоминаем и в следующий раз пробуем первым.
 const cache = new Map(); // 'ru|текст' -> перевод
 let preferred = 0;
 let msToken = '', msTokenExp = 0;
 
-const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what + ': нет ответа ' + ms / 1000 + ' с')), ms))]);
+async function withTimeout(p, ms, what) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(what + ': нет ответа ' + ms / 1000 + ' с')), ms);
+  });
+  try { return await Promise.race([p, timeout]); }
+  finally { clearTimeout(timer); }
+}
 
 // пачки: не больше maxChars символов и maxItems строк
-function chunk(texts, maxChars, maxItems, measure = (t) => t.length) {
+function chunk(texts, maxChars, maxItems, measure = (t) => t.length, engine = core) {
+  if (engine && texts.length && texts.length <= 200) {
+    const sizes = texts.map(measure);
+    const ptr = engine.lengths_buffer();
+    const data = new Uint32Array(engine.memory.buffer, ptr, sizes.length);
+    data.set(sizes);
+    const count = engine.translation_batches(sizes.length, maxChars, maxItems);
+    const batches = [];
+    let start = 0;
+    for (const end of data.subarray(0, count)) {
+      batches.push(Array.from({ length: end - start }, (_, i) => start + i));
+      start = end;
+    }
+    return batches;
+  }
   const out = []; let cur = [], len = 0;
   texts.forEach((t, i) => {
     const l = measure(t);
@@ -81,10 +103,15 @@ const ENGINES = [['Google', google], ['Google-2', googleDict], ['Microsoft', mic
 /** Перевести массив строк. Возвращает массив переводов или null, если не сработал ни один движок (причины — в log). */
 async function translateBatch(fetchFn, texts, to = 'ru', log = () => {}) {
   const out = new Array(texts.length);
-  const todo = [];
-  texts.forEach((t, i) => { const c = cache.get(to + '|' + t); if (c !== undefined) out[i] = c; else todo.push(i); });
-  if (!todo.length) return out;
-  const src = todo.map((i) => texts[i]);
+  const pending = new Map();
+  texts.forEach((text, index) => {
+    const cached = cache.get(to + '|' + text);
+    if (cached !== undefined) { out[index] = cached; return; }
+    if (!pending.has(text)) pending.set(text, []);
+    pending.get(text).push(index);
+  });
+  if (!pending.size) return out;
+  const src = [...pending.keys()];
   const errs = [];
   for (let k = 0; k < ENGINES.length; k++) {
     const e = (preferred + k) % ENGINES.length;
@@ -92,7 +119,11 @@ async function translateBatch(fetchFn, texts, to = 'ru', log = () => {}) {
     try {
       const res = await fn(fetchFn, src, to);
       if (!res || res.length !== src.length) throw new Error(name + ': не совпало число строк');
-      todo.forEach((i, j) => { const t = res[j] || texts[i]; out[i] = t; cache.set(to + '|' + texts[i], t); });
+      src.forEach((text, j) => {
+        const translated = res[j] || text;
+        for (const index of pending.get(text)) out[index] = translated;
+        cache.set(to + '|' + text, translated);
+      });
       if (preferred !== e) log('info', `Перевод: работает ${name}`);
       preferred = e;
       if (cache.size > 20000) cache.clear();
@@ -105,4 +136,4 @@ async function translateBatch(fetchFn, texts, to = 'ru', log = () => {}) {
   return null;
 }
 
-module.exports = { translateBatch };
+module.exports = { translateBatch, chunk };

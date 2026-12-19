@@ -1267,6 +1267,7 @@ async function claudeStream(sender, { id, model, system, messages }) {
 
 
 // ---------- обновления движка ----------
+const browserTools = require('./main/browser-tools');
 const browserCore = require('./main/browser-core');
 const rustNewer = require('./main/version');
 function newer(a, b) {
@@ -1718,9 +1719,9 @@ function registerIpc() {
           if (!href) continue;
           if (rel.includes('manifest')) { out.push({ manifest: abs(href) }); continue; }
           if (!/(^|\s)(icon|apple-touch-icon|apple-touch-icon-precomposed)(\s|$)/.test(rel)) continue;
-          const sz = Math.max(0, ...attr(tag, 'sizes').split(/\s+/).map((x) => parseInt(x, 10) || 0));
+          const sz = browserTools.iconSize(attr(tag, 'sizes'), rel.includes('apple') ? 180 : 32);
           const svg = /svg/i.test(attr(tag, 'type')) || /\.svg(\?|$)/i.test(href);
-          out.push({ url: abs(href), size: svg ? 256 : sz || (rel.includes('apple') ? 180 : 32) });
+          out.push({ url: abs(href), size: svg ? 256 : sz });
         }
       }
     } catch {}
@@ -1731,15 +1732,16 @@ function registerIpc() {
         const j = JSON.parse(await r.text());
         for (const ic of (j.icons || []).slice(0, 20)) {
           if (!ic.src || /maskable/.test(ic.purpose || '')) continue;
-          const sz = Math.max(0, ...String(ic.sizes || '').split(/\s+/).map((x) => parseInt(x, 10) || 0));
-          out.push({ url: new URL(ic.src, m.manifest).href, size: sz || 96 });
+          const sz = browserTools.iconSize(ic.sizes, 96);
+          out.push({ url: new URL(ic.src, m.manifest).href, size: sz });
         }
       } catch {}
     }
-    const list = out.filter((x) => x.url && /^https?:/.test(x.url));
-    // крупный, но не огромный: лучше всего около 128–256
-    list.sort((a, b) => Math.abs(Math.min(a.size, 512) - 192) - Math.abs(Math.min(b.size, 512) - 192));
-    list.push({ url: 'https://' + h + '/apple-touch-icon.png', size: 180 }, { url: 'https://' + h + '/favicon.ico', size: 32 });
+    const list = browserTools.icons(out);
+    for (const [name, size] of [['apple-touch-icon.png', 180], ['favicon.ico', 32]]) {
+      const url = 'https://' + h + '/' + name;
+      if (!list.some(item => item.url === url)) list.push({ url, size });
+    }
     return list;
   }
   async function iconLoad(c) {
@@ -1773,14 +1775,14 @@ function registerIpc() {
     const out = {};
     const want = hosts.slice(0, 80).map(String).map((h) => h.toLowerCase()).filter((h) => /^[a-z0-9.-]{3,100}$/.test(h) && h.includes('.'));
     // значки, которые уже показывали, отдаём из памяти — без диска и без сети
-    const todo = want.filter((h) => { const m = iconMem.get(h); if (m && Date.now() - m.at < (m.data ? 14 * 864e5 : 864e5)) { out[h] = m.data; return false; } return true; });
+    const todo = want.filter((h) => { const m = iconMem.get(h); if (m && browserTools.iconFresh(m.at, m.data)) { out[h] = m.data; return false; } return true; });
     if (!todo.length) return out;
     await useIconSes();
     await Promise.all(todo.map(async (h) => {
       const f = path.join(dir, h + '.txt'), miss = path.join(dir, h + '.none');
       const fsp = fs.promises; // чтение с диска — без остановки основного процесса
-      try { const st = await fsp.stat(f); if (Date.now() - st.mtimeMs < 14 * 864e5) { out[h] = await fsp.readFile(f, 'utf8'); iconMem.set(h, { data: out[h], at: st.mtimeMs }); return; } } catch {}
-      try { const st = await fsp.stat(miss); if (Date.now() - st.mtimeMs < 864e5) { out[h] = ''; iconMem.set(h, { data: '', at: st.mtimeMs }); return; } } catch {}
+      try { const st = await fsp.stat(f); if (browserTools.iconFresh(st.mtimeMs, true)) { out[h] = await fsp.readFile(f, 'utf8'); iconMem.set(h, { data: out[h], at: st.mtimeMs }); return; } } catch {}
+      try { const st = await fsp.stat(miss); if (browserTools.iconFresh(st.mtimeMs, false)) { out[h] = ''; iconMem.set(h, { data: '', at: st.mtimeMs }); return; } } catch {}
       let best = null;
       for (const c of (await iconCandidates(h)).slice(0, 8)) {
         try {
@@ -1942,7 +1944,7 @@ function registerIpc() {
   ipcMain.handle('mini:open', (_e, o) => openMini(o || {}));
   ipcMain.on('mini:cmd', (e, { op, d, t } = {}) => {
     if (!mini || mini.isDestroyed() || e.sender !== mini.webContents) return; // команды только от самого окна
-    if (op === 'opacity') { mini.setOpacity(Math.min(1, Math.max(0.3, mini.getOpacity() + (Number(d) || 0)))); miniSend({ type: 'miniOpacity', v: mini.getOpacity() }); const s = loadSettings(); s.mini = { ...(s.mini || {}), opacity: mini.getOpacity() }; saveSettings(s); }
+    if (op === 'opacity') { mini.setOpacity(browserTools.opacity(mini.getOpacity() + (Number(d) || 0))); miniSend({ type: 'miniOpacity', v: mini.getOpacity() }); const s = loadSettings(); s.mini = { ...(s.mini || {}), opacity: mini.getOpacity() }; saveSettings(s); }
     else if (op === 'click') miniClickThrough(!mini.__ct);
     else if (op === 'close') mini.close();
     else if (op === 'back') { const from = mini.__from; mini.close(); try { win?.webContents.send('mini:back', { wcId: from, t }); win?.focus(); } catch {} }
@@ -1968,15 +1970,13 @@ function registerIpc() {
       if (!dbg.isAttached()) { dbg.attach('1.3'); attached = true; }
       const m = await dbg.sendCommand('Page.getLayoutMetrics');
       const size = m.cssContentSize || m.contentSize;
-      const width = Math.min(Math.ceil(size.width), 4000);
-      const height = Math.min(Math.ceil(size.height), 30000);
+      const { width, height, clips, cut } = browserTools.capture(size);
       const tiles = [];
-      for (let y = 0; y < height; y += 4000) {
-        const h = Math.min(4000, height - y);
-        const r = await dbg.sendCommand('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y, width, height: h, scale: 1 } });
-        tiles.push({ y, h, data: r.data });
+      for (const clip of clips) {
+        const r = await dbg.sendCommand('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip });
+        tiles.push({ y: clip.y, h: clip.height, data: r.data });
       }
-      return { ok: true, width, height, tiles, cut: Math.ceil(size.height) > height };
+      return { ok: true, width, height, tiles, cut };
     } catch (err) { return { ok: false, error: err.message }; }
     finally { if (attached) { try { dbg.detach(); } catch {} } }
   });
@@ -2105,9 +2105,10 @@ function onDownload(item, wc) {
   const send = (extra = {}) => {
     if (!host || host.isDestroyed()) return;
     const p = item.getSavePath() || d.path;
+    const received = item.getReceivedBytes(), total = item.getTotalBytes();
     host.send('dl:update', {
       id, name: path.basename(p || item.getFilename()), path: p, url: item.getURL(),
-      received: item.getReceivedBytes(), total: item.getTotalBytes(), state: item.getState(),
+      received, total, percent: browserTools.percent(received, total), state: item.getState(),
       paused: item.isPaused(), speed: d.speed, danger: DANGER_EXT.test(item.getFilename()), ...extra,
     });
   };
@@ -2116,7 +2117,7 @@ function onDownload(item, wc) {
     const now = Date.now();
     if (now - d.last > 400) {
       const bytes = item.getReceivedBytes();
-      if (d.last) d.speed = Math.max(0, (bytes - d.lastBytes) / ((now - d.last) / 1000));
+      if (d.last) d.speed = browserTools.speed(bytes - d.lastBytes, now - d.last);
       d.last = now; d.lastBytes = bytes;
       send();
     }
@@ -2186,7 +2187,7 @@ function openMini({ url, t, wcId }) {
   mini = w; w.__mini = true; w.__from = wcId; w.__ct = false;
   w.setAlwaysOnTop(true, 'screen-saver');
   try { w.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch {}
-  w.setOpacity(Math.min(1, Math.max(0.3, st.opacity || 1)));
+  w.setOpacity(browserTools.opacity(Number(st.opacity || 1)));
   w.webContents.setWindowOpenHandler(({ url: u }) => { if (win && /^https?:/.test(u)) win.webContents.send('tab:open', { url: u }); return { action: 'deny' }; });
   w.webContents.on('before-input-event', (e, input) => { if (input.type === 'keyDown' && input.key === 'Escape') { e.preventDefault(); w.close(); } });
   w.webContents.on('did-finish-load', () => miniSend({ type: 'mini', t: Number(t) || 0, opacity: w.getOpacity() }));
