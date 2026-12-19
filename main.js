@@ -740,8 +740,7 @@ function servers(s) {
 }
 const fetchText = (u) => directFetch(u).then((r) => r.text());
 async function directFetch(url, ms = 10000, headers) {
-  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms);
-  try { return await probeSession().fetch(url, { signal: ctrl.signal, cache: 'no-store', headers }); } finally { clearTimeout(t); }
+  return probeSession().fetch(url, { signal: AbortSignal.timeout(ms), cache: 'no-store', headers });
 }
 // запрос гарантированно через VPN (в любом режиме) — для проверки связи, IP и скорости
 let vpnProbeSes = null, vpnProbeRules = '';
@@ -749,23 +748,30 @@ async function viaVpnFetch(url, opts = {}, ms = 8000) {
   if (!proxyRules) throw new Error('VPN выключен');
   if (!vpnProbeSes) vpnProbeSes = session.fromPartition('liquid-vpnprobe', { cache: false });
   if (vpnProbeRules !== proxyRules) { await vpnProbeSes.setProxy({ proxyRules, proxyBypassRules: '<local>' }); await vpnProbeSes.closeAllConnections(); vpnProbeRules = proxyRules; }
-  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms);
-  try { return await vpnProbeSes.fetch(url, { ...opts, signal: ctrl.signal, cache: 'no-store' }); } finally { clearTimeout(t); }
+  return vpnProbeSes.fetch(url, { ...opts, signal: AbortSignal.timeout(ms), cache: 'no-store' });
 }
 // подписку панели отдают в формате для v2rayN — так и представляемся; не открылась напрямую — пробуем через VPN
 async function fetchSub(url) {
   const H = { 'user-agent': 'v2rayN/7.0' };
   let err;
-  try { const r = await directFetch(url, 12000, H); if (r.ok) return await r.text(); err = new Error('HTTP ' + r.status); } catch (e) { err = e; }
-  if (proxyRules) { try { const r = await viaVpnFetch(url, { headers: H }, 15000); if (r.ok) return await r.text(); } catch (e) { err = e; } }
+  for (const via of proxyRules ? [false, true] : [false]) {
+    try {
+      const session = via ? viaVpnFetch(url, { headers: H }, 15000) : directFetch(url, 12000, H);
+      const r = await session;
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const keys = decodeSub(await r.text());
+      if (!keys.length) throw new Error('В подписке не нашлось ключей. Проверь ссылку.');
+      return keys;
+    } catch (ex) { err = ex; }
+  }
   throw new Error('Подписка не скачалась: ' + (err?.message || 'нет ответа'));
 }
 
 // вставили текст: ключи и подписки → в список серверов. Возвращает id добавленных
-async function vpnAdd(text) {
+async function vpnAdd(text, refreshId = null) {
   const { keys, subs } = splitInput(text);
   if (!keys.length && !subs.length) throw new Error('Не понимаю, что это. Вставь ключ (vless://, vmess://, trojan://, ss://…), несколько ключей или ссылку подписки https://…');
-  const s = loadSettings(); const list = servers(s); s.vpnSubs = s.vpnSubs || [];
+  const list = [], updates = [];
   const added = [];
   const put = async (key, sub) => {
     let cfg;
@@ -779,18 +785,30 @@ async function vpnAdd(text) {
   };
   for (const k of keys) await put(k);
   for (const url of subs) {
-    const ks = decodeSub(await fetchSub(url));
-    if (!ks.length) throw new Error('В подписке не нашлось ключей. Проверь ссылку — она должна быть «для v2ray / v2rayN / Hiddify».');
+    const ks = await fetchSub(url);
     const sid = keyId(url);
-    for (let j = list.length - 1; j >= 0; j--) if (list[j].sub === sid) list.splice(j, 1); // серверы подписки — заново целиком
     for (const k of ks.slice(0, 300)) await put(k, sid);
     let name = ''; try { name = new URL(url).hostname; } catch {}
-    const sub = { id: sid, url: enc(url), name, at: Date.now(), n: ks.length };
-    const si = s.vpnSubs.findIndex((x) => x.id === sid);
-    if (si >= 0) s.vpnSubs[si] = sub; else s.vpnSubs.push(sub);
+    const n = list.filter(x => x.sub === sid).length;
+    if (!n) throw new Error('В подписке нет поддерживаемых серверов');
+    updates.push({ id: sid, url: enc(url), name, at: Date.now(), n });
   }
   if (!added.length) throw new Error('Ни один ключ не подошёл');
-  s.vpnServers = list; saveSettings(s);
+  // После сетевых запросов применяем только полученные изменения к свежим настройкам.
+  const s = loadSettings();
+  s.vpnSubs ||= [];
+  if (refreshId && !s.vpnSubs.some(x => x.id === refreshId)) return [];
+  let merged = servers(s);
+  for (const sub of updates) {
+    merged = merged.filter(x => x.sub !== sub.id);
+    const si = s.vpnSubs.findIndex(x => x.id === sub.id);
+    if (si >= 0) s.vpnSubs[si] = sub; else s.vpnSubs.push(sub);
+  }
+  for (const item of list) {
+    const index = merged.findIndex(x => x.id === item.id);
+    if (index >= 0) merged[index] = { ...merged[index], ...item }; else merged.push(item);
+  }
+  s.vpnServers = merged; saveSettings(s);
   diag.log('info', 'vpn', `Добавлено серверов: ${added.length}${subs.length ? ' (из подписки)' : ''}`);
   return added;
 }
@@ -800,7 +818,7 @@ async function vpnSubsUpdate(force) {
   let n = 0;
   for (const sub of s.vpnSubs || []) {
     if (!force && Date.now() - (sub.at || 0) < 24 * 3600e3) continue;
-    try { await vpnAdd(dec(sub.url)); n++; } catch (e) { diag.log('warn', 'vpn', `Подписка ${sub.name}: ${e.message}`); }
+    try { if ((await vpnAdd(dec(sub.url), sub.id)).length) n++; } catch (e) { diag.log('warn', 'vpn', `Подписка ${sub.name}: ${e.message}`); }
   }
   return n;
 }
@@ -1289,10 +1307,19 @@ async function claudeStream(sender, { id, model, system, messages }) {
 
 // ---------- обновления движка ----------
 function newer(a, b) {
-  const pa = String(a).split('-')[0].split('.').map(Number);
-  const pb = String(b).split('-')[0].split('.').map(Number);
+  const pa = String(a).split(/[+-]/)[0].split('.').map(Number);
+  const pb = String(b).split(/[+-]/)[0].split('.').map(Number);
   for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0); }
-  return false;
+  const pre = v => String(v).split('+')[0].split('-').slice(1).join('-').split('.');
+  const x = pre(a), y = pre(b);
+  if (!x[0] || !y[0]) return !x[0] && !!y[0];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const nx = /^\d+$/.test(x[i]), ny = /^\d+$/.test(y[i]);
+    if (nx !== ny) return ny;
+    return nx ? Number(x[i]) > Number(y[i]) : x[i] > y[i];
+  }
+  return x.length > y.length;
 }
 function findInstaller() {
   // 1) установлено через Liquid-Setup.exe: %LOCALAPPDATA%\Liquid\app\Liquid.exe → ..\Liquid-Setup.exe
@@ -1344,7 +1371,7 @@ function readUpdStatus() { try { return JSON.parse(fs.readFileSync(updStatusFile
 function sendUpd() { broadcast('update:state', { ...upd, poll: undefined, current: app.getVersion(), auto: loadSettings().autoUpdate !== false }); }
 
 async function fetchJson(url) {
-  const r = await net.fetch(url, { cache: 'no-store', headers: { accept: 'application/vnd.github+json' } });
+  const r = await net.fetch(url, { signal: AbortSignal.timeout(20000), cache: 'no-store', headers: { accept: 'application/vnd.github+json' } });
   if (!r.ok) throw new Error(r.status === 404 ? 'релизы недоступны (репозиторий приватный?)' : 'GitHub ответил ' + r.status);
   return r.json();
 }
@@ -1360,12 +1387,18 @@ function markFailed(version) {
   s.updFail = { version, n: f.n + 1, at: Date.now() }; saveSettings(s);
 }
 
-async function checkUpdates(manual = false) {
+let checkingUpdate = null;
+function checkUpdates(manual = false) {
+  if (!checkingUpdate) checkingUpdate = runUpdateCheck(manual).finally(() => { checkingUpdate = null; });
+  return checkingUpdate;
+}
+async function runUpdateCheck(manual) {
   const s = loadSettings();
   upd.checkedAt = Date.now();
   // обновление уже скачивается, собирается или ждёт перезапуска — второй установщик не запускаем даже по кнопке
   if (['download', 'building', 'ready'].includes(upd.state)) return;
-  if (installerBusy()) { watchInstaller(installerBusy().version); return; }
+  const busy = installerBusy();
+  if (busy) { watchInstaller(busy.version); return; }
   try {
     const j = await fetchJson(RELEASES);
     const version = String(j.tag_name || '').replace(/^v/, '');
@@ -1377,7 +1410,7 @@ async function checkUpdates(manual = false) {
       await checkEngine(manual);
       return;
     }
-    if (s.autoUpdate === false || !app.isPackaged || process.platform !== 'win32') {
+    if (loadSettings().autoUpdate === false || !app.isPackaged || process.platform !== 'win32') {
       if (s.updSnooze && Date.now() < s.updSnooze && !manual) return;
       pendingSetup = { version, asset, sum };
       win?.webContents.send('update', { latest: version, current: cur });
@@ -1399,7 +1432,7 @@ async function checkEngine(manual) {
   if (!app.isPackaged || process.platform !== 'win32' || loadSettings().autoUpdate === false) return;
   try {
     const curMajor = Number(process.versions.electron.split('.')[0]);
-    const r = await net.fetch('https://registry.npmjs.org/electron', { headers: { accept: 'application/vnd.npm.install-v1+json' }, cache: 'no-store' });
+    const r = await net.fetch('https://registry.npmjs.org/electron', { signal: AbortSignal.timeout(30000), headers: { accept: 'application/vnd.npm.install-v1+json' }, cache: 'no-store' });
     if (!r.ok) return;
     const meta = await r.json();
     const stable = Object.keys(meta.versions || {}).filter((v) => !v.includes('-'));
@@ -1425,9 +1458,15 @@ async function checkEngine(manual) {
 async function downloadVerified(version, asset, sumAsset) {
   const dir = path.join(app.getPath('userData'), 'updates'); fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `Liquid-Setup-${version}.exe`);
-  let buf = fs.existsSync(file) ? fs.readFileSync(file) : null;
-  if (!buf || buf.length !== asset.size) {
-    const r = await net.fetch(asset.browser_download_url);
+  if (!sumAsset) throw new Error('В релизе нет контрольной суммы — обновление не ставлю');
+  const sum = await net.fetch(sumAsset.browser_download_url, { signal: AbortSignal.timeout(30000), cache: 'no-store' });
+  if (!sum.ok) throw new Error('Не удалось получить контрольную сумму: HTTP ' + sum.status);
+  const want = (await sum.text()).trim().split(/\s+/)[0].toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(want)) throw new Error('Некорректная контрольная сумма релиза');
+  const digest = async data => Buffer.from(await crypto.webcrypto.subtle.digest('SHA-256', data)).toString('hex');
+  let buf = await fs.promises.readFile(file).catch(() => null);
+  if (!buf || buf.length !== asset.size || await digest(buf) !== want) {
+    const r = await net.fetch(asset.browser_download_url, { signal: AbortSignal.timeout(600000), cache: 'no-store' });
     if (!r.ok) throw new Error('не скачался установщик: ' + r.status);
     // читаем по частям, чтобы карточка показывала, сколько скачалось
     const total = asset.size || Number(r.headers.get('content-length')) || 0;
@@ -1440,13 +1479,9 @@ async function downloadVerified(version, asset, sumAsset) {
     }
     buf = Buffer.concat(parts); upd.progress = 100;
     if (asset.size && buf.length !== asset.size) throw new Error('установщик скачался не целиком');
+    if (await digest(buf) !== want) throw new Error('Контрольная сумма установщика не совпала — обновление отменено');
+    await fs.promises.writeFile(file, buf);
   }
-  if (!sumAsset) throw new Error('в релизе нет контрольной суммы — обновление не ставлю');
-  const want = (await (await net.fetch(sumAsset.browser_download_url)).text()).trim().split(/\s+/)[0].toLowerCase();
-  // ~100 МБ: считаем и пишем в фоне (раньше основной процесс замирал на 0,3–1,2 с — окно не отвечало)
-  const got = Buffer.from(await crypto.webcrypto.subtle.digest('SHA-256', buf)).toString('hex');
-  if (want !== got) throw new Error('контрольная сумма установщика не совпала — обновление отменено');
-  await fs.promises.writeFile(file, buf);
   for (const f of fs.readdirSync(dir)) if (f !== path.basename(file)) { try { fs.rmSync(path.join(dir, f), { force: true }); } catch {} }
   return file;
 }
