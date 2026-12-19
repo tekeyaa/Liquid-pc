@@ -55,25 +55,49 @@
     catch { return Promise.resolve(false); }
     return Promise.race([run, new Promise((r) => setTimeout(() => r(true), 2000))]);
   };
+  // После смены маршрута повторяем только зависшую навигацию YouTube.
+  // Не трогаем работающий плеер, другие вкладки и уже покинутые адреса.
+  const ytPending = new WeakMap();
+  const youtube = url => /^https:\/\/(?:www\.|m\.)?youtube\.com\//i.test(url);
+  L.onYoutubeRoute(() => {
+    if (!stallOn()) return;
+    for (const tab of tabs) {
+      const wv = tab.wv, item = ytPending.get(wv);
+      if (!item) continue;
+      if (item.tab.wv !== wv || !wv.isConnected || item.tab.playing || Date.now() - item.at > 120000) continue;
+      if (!item.failed && !item.stalled) continue;
+      ytPending.delete(wv);
+      try { quiet(wv.loadURL(item.url)); } catch {}
+    }
+  });
   window.onWebviewCreated = (tab, wv) => {
     let timer = 0;
     const stop = () => { clearTimeout(timer); timer = 0; };
     wv.addEventListener('did-start-navigation', (e) => {
-      if (!e.isMainFrame || e.isInPlace || e.isSameDocument || !/^https?:/.test(e.url)) return;
+      if (!e.isMainFrame || e.isInPlace || e.isSameDocument) return;
+      if (!e.url.startsWith(ERRPAGE)) ytPending.delete(wv);
+      if (!/^https?:/.test(e.url)) { stop(); return; }
+      if (youtube(e.url)) ytPending.set(wv, { tab, url: e.url, at: Date.now(), stalled: Date.now() - (retried.get(e.url) || 0) < 5 * 60e3 });
       stop();
       const url = e.url;
       timer = setTimeout(async () => {
         timer = 0;
         if (!tab.wv || tab.wv !== wv || !tab.loading) return;
+        const pending = ytPending.get(wv);
         const cur = tab.url || '';
-        if (cur && cur !== url && hostOf(cur) !== hostOf(url)) return;
-        if (!(await blank(wv))) return;
+        if (!pending && cur && cur !== url && hostOf(cur) !== hostOf(url)) return;
+        // До первого ответа reload() перезагружает предыдущий документ, например новую вкладку.
+        const uncommitted = pending && hostOf(cur) !== hostOf(url);
+        if (!uncommitted && !(await blank(wv))) return;
+        if (tab.wv !== wv || !tab.loading || (pending && ytPending.get(wv) !== pending)) return;
+        if (pending && tab.playing) return;
+        if (pending) pending.stalled = true;
         const host = hostOf(url);
         const again = Date.now() - (retried.get(url) || 0) < 5 * 60e3;
         L.diag.log('warn', 'загрузка', `Страница ${STALL_MS / 1000} с грузится и пустая${again ? ' (снова, после перезагрузки)' : ''}`, host);
         if (stallOn() && !again) {
           retried.set(url, Date.now());
-          try { wv.reload(); } catch {}
+          try { if (pending) quiet(wv.loadURL(url)); else wv.reload(); } catch {}
           if (tab === active) toast(`${host} завис пустым — перезагрузил`, false, { label: 'Почему?', run: () => window.openNetDiag(tab) });
         } else if (tab === active) {
           toast(`${host} не загружается`, true, { label: 'Почему не открылось?', run: () => window.openNetDiag(tab) });
@@ -81,8 +105,17 @@
       }, STALL_MS);
     });
     wv.addEventListener('did-stop-loading', stop);
-    wv.addEventListener('did-fail-load', (e) => { if (e.isMainFrame) stop(); });
-    wv.addEventListener('destroyed', stop);
+    wv.addEventListener('did-fail-load', e => {
+      if (!e.isMainFrame || e.errorCode === -3) return;
+      const item = ytPending.get(wv);
+      if (item && e.validatedURL === item.url) item.failed = true;
+      stop();
+    });
+    wv.addEventListener('did-finish-load', () => {
+      const item = ytPending.get(wv);
+      if (item && !item.failed && youtube(tab.url)) ytPending.delete(wv);
+    });
+    wv.addEventListener('destroyed', () => { stop(); ytPending.delete(wv); });
   };
 
   // ================= настройки =================

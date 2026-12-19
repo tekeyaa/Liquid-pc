@@ -984,13 +984,17 @@ async function startDpi() {
   try {
     const strat = DPI_STRATS[loadSettings().dpiStrat] ? loadSettings().dpiStrat : 'slow-doh';
     const port = await dpiXray.start(null, (p) => DPI_CONFIG(p, strat));
+    if (loadSettings().antiDpi === false) { dpiXray.stop(); return false; }
     dpiCur = strat;
     smart.dpi = `SOCKS5 127.0.0.1:${port}; SOCKS 127.0.0.1:${port}`;
     await applyProxy({ close: true });
+    broadcast('youtube:route-ready');
     diag.log('info', 'обход', `Обход замедления включён (Twitch, YouTube, Discord без VPN), способ ${strat}`);
     return true;
   } catch (e) {
     smart.dpi = '';
+    await applyProxy({ close: false }).catch(() => {});
+    broadcast('youtube:route-ready');
     diag.log('warn', 'обход', 'Обход замедления не запустился: ' + e.message);
     return false;
   }
@@ -1032,7 +1036,9 @@ async function probeDpi(force) {
     }
   } finally { px.stop(); dpiProbing = false; }
   const ok = Object.entries(res).filter(([, ms]) => isFinite(ms)).sort((a, b) => a[1] - b[1]);
-  const s2 = loadSettings(); s2.dpiProbeAt = Date.now();
+  const s2 = loadSettings();
+  if (s2.antiDpi === false || !smart.dpi) return;
+  s2.dpiProbeAt = Date.now();
   const line = Object.entries(res).map(([k, ms]) => `${k} ${isFinite(ms) ? ms + ' мс' : 'не открылось'}`).join(', ');
   if (!ok.length) { saveSettings(s2); diag.log('warn', 'обход', 'Замер способов: ни один не открыл Twitch и YouTube — оставляю прежний (' + line + ')'); return; }
   const [win, ms] = ok[0];
@@ -1041,14 +1047,15 @@ async function probeDpi(force) {
   if (win !== dpiCur && (!isFinite(cur) || ms < cur * 0.8)) {
     s2.dpiStrat = win; saveSettings(s2);
     diag.log('info', 'обход', `Замер способов: ${line}. Переключаю обход на ${win}`);
-    dpiRestarts = 0; await startDpi();
+    dpiRestarts = 0; if (!await startDpi()) return;
     broadcast('toast', { text: `Обход замедления: подобрал способ быстрее для твоего провайдера (${win})` });
   } else { saveSettings(s2); diag.log('info', 'обход', `Замер способов: ${line}. Оставляю ${dpiCur}`); }
 }
 async function stopDpi() {
-  dpiXray?.stop();
   smart.dpi = '';
+  dpiXray?.stop();
   await applyProxy({ close: true });
+  broadcast('youtube:route-ready');
 }
 
 // --- чему «умный» VPN может учиться ---

@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('liquid', {
   tabs: { onNav: on('tab:nav'), onOpen: on('tab:open'), onSearch: on('tab:search'), thumb: (wcId) => ipcRenderer.invoke('tab:thumb', wcId) },
   devtools: (wcId) => ipcRenderer.send('webview:devtools', wcId),
   onShortcut: on('shortcut'),
+  onYoutubeRoute: on('youtube:route-ready'),
   onToast: on('toast'),
   onPopupBlocked: on('popup:blocked'),
   popupAllow: (site) => ipcRenderer.invoke('popup:allow', site),

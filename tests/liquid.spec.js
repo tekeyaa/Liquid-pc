@@ -288,6 +288,17 @@ test('Liquid Player: свой плеер на весь экран рисует �
   await expect.poll(() => inTab(`!!document.fullscreenElement`)).toBe(false);
   await inTab(`window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', key: 'Escape', bubbles: true }))`);
   await expect.poll(() => inTab(`!!document.querySelector('lq-player')`)).toBe(false);
+  // Контейнер сайта (YouTube): один владелец fullscreen, выход и повторный вход.
+  await inTab(`(() => { const v = document.getElementById('v'), box = document.createElement('div'); box.id = 'movie_player'; v.before(box); box.append(v); v.play(); })()`);
+  for (const method of ['exit', 'key']) {
+    await win.waitForTimeout(1600);
+    await inTabGesture(`document.getElementById('movie_player').requestFullscreen()`);
+    await expect.poll(() => inTab(`document.fullscreenElement?.id === 'movie_player' && !!document.querySelector('#movie_player > lq-player')?.dataset.lqUsed`)).toBe(true);
+    if (method === 'exit') await inTab(`document.exitFullscreen()`);
+    else await inTab(`window.dispatchEvent(new KeyboardEvent('keydown', {code:'KeyF', bubbles:true}))`);
+    await expect.poll(() => inTab(`!document.fullscreenElement && !document.querySelector('lq-player')`)).toBe(true);
+    await expect.poll(() => win.evaluate(() => !document.body.classList.contains('fs'))).toBe(true);
+  }
   // сайт уходит в полный экран со своим плеером — вместо него открывается Liquid Player
   await win.waitForTimeout(1700); // сразу после закрытия плеер сам не открывается (защита от повторов)
   await inTabGesture(`document.getElementById('v').requestFullscreen()`);

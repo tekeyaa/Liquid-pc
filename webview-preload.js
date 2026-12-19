@@ -2281,6 +2281,7 @@ function lpVol(x) { setVolume(lp.v, Math.max(0, Math.min(1, Math.round(x * 100) 
 function lpSeek(d) { const v = lp.v; v.currentTime = Math.max(0, Math.min((v.duration || 1e9) - 0.1, v.currentTime + d)); lpHud((d > 0 ? '+' : '−') + Math.abs(d) + ' с'); }
 function lpRate(d) { const v = lp.v; const r = Math.max(0.25, Math.min(4, Math.round((v.playbackRate + d) * 4) / 4)); v.playbackRate = r; vt.want.speed = r; lpHud('Скорость ' + fmtRate(r)); lpRender(); }
 async function lpFull() {
+  if (document.fullscreenElement && document.fullscreenElement === lp.siteFs) { await lpClose(); return; }
   if (document.fullscreenElement === lp.host) { try { await document.exitFullscreen(); } catch {} return; }
   if (!(await lpFullscreen())) lpHud('Полный экран: нажми F');
 }
@@ -2289,12 +2290,17 @@ async function lpFull() {
 async function lpFullscreen() {
   if (!lp.open) return false;
   if (navigator.userActivation && navigator.userActivation.isActive) { try { await lp.host.requestFullscreen({ navigationUI: 'hide' }); return true; } catch {} }
-  const done = new Promise((ok) => { const t = setTimeout(ok, 1500); document.addEventListener('fullscreenchange', function f() { if (document.fullscreenElement === lp.host) { clearTimeout(t); document.removeEventListener('fullscreenchange', f); ok(); } }); });
+  const done = new Promise(resolve => {
+    const finish = () => { clearTimeout(t); document.removeEventListener('fullscreenchange', changed); resolve(); };
+    const changed = () => { if (!lp.open || document.fullscreenElement === lp.host) finish(); };
+    const t = setTimeout(finish, 1500);
+    document.addEventListener('fullscreenchange', changed);
+  });
   try { await ipcRenderer.invoke('lp:gesture'); } catch {}
   await done;
   return document.fullscreenElement === lp.host;
 }
-document.addEventListener('liquid:lpfs', () => { if (lp.open && document.fullscreenElement !== lp.host) lp.host.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); });
+document.addEventListener('liquid:lpfs', () => { if (lp.open && !lp.siteFs && document.fullscreenElement !== lp.host) lp.host.requestFullscreen({ navigationUI: 'hide' }).catch(() => {}); });
 function lpAct(b) {
   const a = b.dataset.a, v = lp.v;
   if (b.dataset.sr) { vt.sr = b.dataset.sr; toHost({ type: 'srPref', level: vt.sr, hdr: vt.srHdr }); lp.dirty = true; lpRender(); return; }
@@ -2372,7 +2378,7 @@ if (!IS_FRAME && /^https?:$/.test(location.protocol)) window.addEventListener('l
 const ytSkip = () => { const b = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern'); return b && b.offsetParent ? b : null; };
 function lpCaptions() {
   const box = lp.root.querySelector('.cap'), v = lp.v;
-  if (!v.isConnected) { lpClose(); return; } // сайт убрал видео (ушли на другую страницу)
+  if (!v?.isConnected || !lp.host.isConnected) { lpClose(true); return; } // сайт убрал видео (ушли на другую страницу)
   lp.root.querySelector('.skip').classList.toggle('on', !!ytSkip());
   let t = '';
   const yt = document.querySelector('.ytp-caption-window-container');
@@ -2493,6 +2499,9 @@ function lpLoop() {
     lp.eng.gpuMark();
   } catch (e) {
     console.warn('[liquid] Liquid Player:', e && e.message);
+    // Ошибка чтения видео не должна повторяться на каждом кадре.
+    if (lp.fromFs) { lpClose(true); return; }
+    if (lp.raf) cancelAnimationFrame(lp.raf);
     lpError('Этот сайт не разрешает обрабатывать своё видео (защита от копирования или чужой сервер). Открой обычный плеер.');
   } finally { if (vf) vf.close(); }
   // пока на паузе: шейдер нейросети мог собраться — перерисуем лучшим
@@ -2537,7 +2546,7 @@ function lpKey(e) {
 }
 const LP_EV = ['play', 'pause', 'volumechange', 'ratechange', 'progress', 'waiting', 'playing', 'seeked', 'durationchange'];
 function lpOpen(v, fromFs) {
-  if (!v || lp.open) return;
+  if (!v || lp.open || lp.closing) return;
   if (v.mediaKeys) { toHost({ type: 'videoErr', error: 'защищённое видео (DRM) — сервис не разрешает показывать его в своём плеере' }); return; }
   lpBuild(); if (!lp.host) return;
   // свежий холст на каждое открытие: у закрытого плеера контекст видеокарты освобождён, второй раз его не получить
@@ -2552,7 +2561,12 @@ function lpOpen(v, fromFs) {
   lp.root.querySelector('.err').classList.remove('on');
   // слой чёткости поверх плеера сайта не нужен, пока открыт наш (видеокарта занята одним)
   vt.srMap.get(v)?.destroy();
-  document.documentElement.appendChild(lp.host);
+  // Не создаём второй полноэкранный слой поверх контейнера сайта.
+  const owner = document.fullscreenElement;
+  lp.siteFs = owner && owner !== v && owner.contains(v) ? owner : null;
+  lp.fromFs = !!(fromFs || lp.siteFs);
+  (lp.siteFs || document.documentElement).appendChild(lp.host);
+  delete lp.host.dataset.lqUsed;
   lp.onEv = (e) => {
     if (e && e.type === 'seeked' && lp.eng) lp.eng.resetPrev(); // после перемотки прошлого кадра нет (сеть на два кадра)
     if (e && (e.type === 'seeked' || e.type === 'ratechange') && lp.fg) { lp.fg.restart(); lp.dirty = true; }
@@ -2580,30 +2594,45 @@ function lpOpen(v, fromFs) {
     else if (lp.eng.gpuMs) lpRender(); // обновить «мс на кадр» в строке
   }, 2000);
   lp.capT = setInterval(lpCaptions, 250);
-  if (!fromFs) lpFullscreen(); // не вышло — остаёмся во всё окно, F или кнопка включат полный экран
+  if (!lp.fromFs) lpFullscreen(); // не вышло — остаёмся во всё окно, F или кнопка включат полный экран
   lpLayout(); lpRender(); lpUi(); lpLoop();
   ytBest();
   toHost({ type: 'lpOpen', on: true });
 }
 async function lpClose(keepFs) {
   if (!lp.open) return;
-  const v = lp.v;
+  const v = lp.v, siteFs = lp.siteFs, host = lp.host;
+  lp.closing = true;
+  lp.closedAt = performance.now();
   lp.open = false; cancelAnimationFrame(lp.raf); clearInterval(lp.perfT); clearInterval(lp.capT); clearTimeout(lp.uiT);
   for (const ev of LP_EV) v.removeEventListener(ev, lp.onEv);
   v.removeEventListener('timeupdate', lp.onTime);
   window.removeEventListener('keydown', lpKey, true);
   lpMenu(false);
-  // выходим из полного экрана целиком (под нашим мог остаться полноэкранный плеер сайта)
-  if (!keepFs) for (let i = 0; i < 3 && document.fullscreenElement; i++) { try { await document.exitFullscreen(); } catch { break; } }
-  lp.eng.destroy(); lp.eng = null;
-  lp.host.remove(); lp.v = null; lp.closedAt = performance.now();
-  toHost({ type: 'lpOpen', on: false });
+  try {
+    // Выходим только из режима, которым управляет текущий экземпляр.
+    if (!keepFs && document.fullscreenElement && (document.fullscreenElement === host || document.fullscreenElement === siteFs || (lp.fromFs && document.fullscreenElement === v))) {
+      await document.exitFullscreen().catch(() => {});
+      if (lp.fromFs && document.fullscreenElement === v) await document.exitFullscreen().catch(() => {});
+    }
+  } finally {
+    lp.eng?.destroy(); lp.eng = null; lp.fg = null;
+    host.remove(); lp.v = null; lp.siteFs = null; lp.fromFs = false;
+    lp.closing = false; lp.closedAt = performance.now();
+    toHost({ type: 'lpOpen', on: false });
+  }
   setTimeout(srSync, 100);
 }
 // сайт ушёл в полный экран со своим плеером — подменяем его нашим (нажатие пользователя ещё действует)
 document.addEventListener('fullscreenchange', () => {
   const fs = document.fullscreenElement;
+  if (lp.closing) return;
   if (lp.open) {
+    if (lp.siteFs) {
+      if (fs !== lp.siteFs) lpClose(true);
+      else lpLayout();
+      return;
+    }
     // наш плеер вышел из полного экрана: открыт вместо полноэкранного плеера сайта — закрываемся совсем
     // (под нами мог остаться полноэкранный плеер сайта — выходим и из него); открыт кнопкой — остаёмся в окне
     if (fs === lp.host) return;
@@ -2614,7 +2643,8 @@ document.addEventListener('fullscreenchange', () => {
   const v = fs.tagName === 'VIDEO' ? fs : [...fs.querySelectorAll('video')].sort((a, b) => b.offsetWidth * b.offsetHeight - a.offsetWidth * a.offsetHeight)[0];
   if (!v || !v.videoWidth || v.mediaKeys || vt.skip.get(v) === 'drm') return;
   lpOpen(v, true);
-  if (lp.open) lpFullscreen().then((ok) => { if (!ok && lp.open && document.fullscreenElement !== lp.host) lpClose(true); }); // не вышло — остаётся плеер сайта
+  const engine = lp.eng;
+  if (lp.open && !lp.siteFs) lpFullscreen().then((ok) => { if (!ok && lp.open && engine === lp.eng && document.fullscreenElement !== lp.host) lpClose(true); }); // не вышло — остаётся плеер сайта
 });
 // Alt+Enter — открыть видео под курсором (или главное) в Liquid Player
 window.addEventListener('keydown', (e) => {

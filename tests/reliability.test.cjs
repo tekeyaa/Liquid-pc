@@ -68,3 +68,38 @@ test('Подписка сохраняет новые настройки и уч�
   assert.equal(state.vpnSubs.length, 0);
   assert.equal(state.vpnServers.length, 0);
 });
+
+test('YouTube: смена маршрута повторяет только неудачные загрузки', async () => {
+  const script = fs.readFileSync(path.join(__dirname, '../renderer/features3.js'), 'utf8');
+  const handlers = {}, calls = [], timers = [];
+  const wv = {
+    isConnected: true, addEventListener(name, fn) { handlers[name] = fn; },
+    loadURL(url) { calls.push(url); }, reload() { throw Error('Нельзя обновлять прежнюю страницу'); },
+  };
+  const tab = { wv, loading: true, url: 'file:///newtab.html' };
+  const window = {};
+  let recover, enabled = true;
+  const context = {
+    window, tabs: [tab], active: null, ERRPAGE: 'file:///error.html',
+    L: { onYoutubeRoute(fn) { recover = fn; }, diag: { log() {} } },
+    lsGet: () => enabled, quiet() {}, hostOf: url => new URL(url).hostname,
+    setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {},
+  };
+  const body = script.slice(script.indexOf('const STALL_MS'), script.indexOf('window.features3Init'));
+  require('node:vm').runInNewContext(body, context);
+  window.onWebviewCreated(tab, wv);
+  const target = 'https://www.youtube.com/watch?v=test';
+  const start = url => handlers['did-start-navigation']({ isMainFrame: true, url });
+  const fail = () => handlers['did-fail-load']({ isMainFrame: true, validatedURL: target, errorCode: -2 });
+  start(target);
+  await timers.at(-1)();
+  assert.deepEqual(calls, [target]);
+  start(target); fail(); start(context.ERRPAGE + '#error');
+  recover(); recover();
+  assert.deepEqual(calls, [target, target]);
+  start(target); fail(); start('https://example.org/'); recover();
+  start(target); fail(); tab.playing = true; recover(); tab.playing = false;
+  start(target); fail(); enabled = false; recover(); enabled = true;
+  start(target); tab.url = target; handlers['did-finish-load'](); recover();
+  assert.equal(calls.length, 2);
+});
