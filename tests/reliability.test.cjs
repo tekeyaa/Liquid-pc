@@ -236,3 +236,29 @@ test('Rust browser settings and suggestion cache match fallback', () => {
     assert.deepEqual(cache.get(0), [7]);
   }
 });
+
+test('Rust planner counts shared renderers once and protects active groups', () => {
+  const { memoryPlan } = require('../main/browser-core');
+  const tabs = [ [1,11,400], [2,11,400], [3,12,300], [4,13,300], [5,0,500] ]
+    .map(([wcId,pid,mb]) => ({wcId,pid,mb}));
+  const plan = (limit, times) => memoryPlan(tabs, {limit,
+    candidates: times.map((time,i) => ({id:i+1,time}))});
+  assert.deepEqual(plan(900,[1,null,3,4,0]), { before:1000, ids:[3] });
+  assert.deepEqual(plan(900,[1,5,3,4]), { before:1000, ids:[3] });
+  assert.deepEqual(plan(900,[1,2,3,4]), { before:1000, ids:[1,2] });
+  assert.deepEqual(plan(1000,[1,2,3,4]), { before:1000, ids:[] });
+  assert.deepEqual(plan(0,[1,2,3,4]), { before:1000, ids:[] });
+  assert.deepEqual(plan(100,[1,null,3,4]), { before:1000, ids:[3,4] });
+});
+
+test('Rust and fallback select identical tabs across mixed processes', () => {
+  const { memoryPlan } = require('../main/browser-core');
+  let seed = 123;
+  const rand = n => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n;
+  for (let i = 0; i < 250; i++) {
+    const tabs = Array.from({length: rand(90)}, (_,j) => ({wcId: j+1, pid: rand(38), mb: rand(500)}));
+    const candidates = tabs.filter(() => rand(5)).map(t => ({id:t.wcId, time:rand(20)}));
+    const request = {limit:rand(7000), candidates};
+    assert.deepEqual(memoryPlan(tabs, request), memoryPlan(tabs, request, null));
+  }
+});

@@ -82,7 +82,7 @@ contextBridge.exposeInMainWorld('liquid', {
     remove: (id) => ipcRenderer.invoke('ext:remove', id),
     open: (id, page) => ipcRenderer.send('ext:open', { id, page }),
   },
-  mem: () => ipcRenderer.invoke('mem:info'),
+  mem: request => ipcRenderer.invoke('mem:info', request),
   trimCache: () => ipcRenderer.invoke('cache:trim'),
   onNote: on('note:add'),
   shot: {

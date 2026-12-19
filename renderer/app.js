@@ -305,23 +305,23 @@ async function memPressureCheck() {
   if (!limit) return 0;
   const cand = tabs.filter(autoSleepable);
   if (!cand.length) return 0;
-  let m; try { m = await L.mem(); } catch { return 0; }
-  // у нескольких вкладок бывает общий процесс — считаем каждый процесс один раз
-  const byPid = new Map();
-  for (const x of m.tabs || []) if (x.pid) byPid.set(x.pid, x.mb);
-  let total = [...byPid.values()].reduce((a, b) => a + b, 0);
-  if (total <= limit) return 0;
-  const before = total;
-  const pidOf = new Map((m.tabs || []).map((x) => [x.wcId, x.pid]));
+  const snapshot = new Map(cand.filter(t => t.wcId).map(t => [t.wcId, { t, time: t.lastActive, url: t.url }]));
+  const candidates = Array.from(snapshot, ([id, entry]) => ({ id, time: entry.time }));
+  let m;
+  try { m = await L.mem({ limit, candidates }); } catch { return 0; }
+  if (Number(settings.sleepMem ?? 1536) !== limit) return 0;
+  if (!m.plan) return 0;
   let n = 0;
-  for (const t of cand.sort((a, b) => a.lastActive - b.lastActive)) {
-    if (total <= limit * 0.85) break; // с запасом, чтобы не усыплять по одной каждые полминуты
-    if (!autoSleepable(t)) continue;
-    const pid = pidOf.get(t.wcId);
-    if (!sleepTab(t, 'память')) continue;
-    n++;
-    if (pid && !tabs.some((o) => o.wv && pidOf.get(o.wcId) === pid)) { total -= byPid.get(pid) || 0; byPid.delete(pid); }
+  const before = m.plan.before;
+  // Пока шёл запрос, пользователь мог переключиться, открыть страницу или начать ввод.
+  const selected = [];
+  for (const id of m.plan.ids) {
+    const entry = snapshot.get(id);
+    if (!entry || entry.t.wcId !== id || !autoSleepable(entry.t) ||
+        entry.t.lastActive !== entry.time || entry.t.url !== entry.url || !tabs.includes(entry.t)) return 0;
+    selected.push(entry.t);
   }
+  for (const t of selected) if (sleepTab(t, 'память')) n++;
   if (n) {
     const k = n % 10 === 1 && n % 100 !== 11 ? 'фоновую вкладку' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'фоновые вкладки' : 'фоновых вкладок';
     toast(`Усыпил ${n} ${k} — не хватало памяти`);

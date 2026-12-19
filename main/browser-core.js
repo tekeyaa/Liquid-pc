@@ -56,3 +56,43 @@ function suggestions(engine = instantiate()) {
   };
 }
 module.exports = { core, sleepSetting, suggestions };
+
+// Consume one snapshot synchronously. An absent timestamp marks a protected tab.
+function memoryPlan(tabs, request, engine = core) {
+  if (!Array.isArray(request?.candidates) || !Number.isFinite(request.limit)) return null;
+  const times = new Map(request.candidates.map(c => [c.id, c.time]));
+  if (!engine) {
+    const groups = new Map(), ids = [];
+    for (const { wcId, pid, mb } of tabs) {
+      if (!pid) continue;
+      const group = groups.get(pid) || { ids: [], newest: 0, mb: 0 };
+      group.ids.push(wcId);
+      const time = times.get(wcId);
+      group.newest = Number.isFinite(time) && time >= 0 ? Math.max(group.newest, time) : Infinity;
+      group.mb = Math.max(group.mb, mb);
+      groups.set(pid, group);
+    }
+    const all = [...groups.values()];
+    const before = all.reduce((n, g) => n + g.mb, 0);
+    let remaining = before;
+    if (request.limit > 0 && before > request.limit) {
+      for (const g of all.sort((a,b) => a.newest - b.newest || a.ids[0] - b.ids[0])) {
+        if (remaining <= request.limit * 0.85 || g.newest === Infinity) break;
+        if (!g.mb) continue;
+        ids.push(...g.ids);
+        remaining -= g.mb;
+      }
+    }
+    return { before, ids };
+  }
+  engine.begin_plan();
+  for (const { wcId, pid, mb } of tabs) {
+    const time = times.get(wcId);
+    engine.add_tab(wcId, pid, mb, Number.isFinite(time) ? time : -1);
+  }
+  const before = engine.finish_plan(request.limit);
+  const ids = [];
+  for (let id = engine.next_tab(); id; id = engine.next_tab()) ids.push(id);
+  return { before, ids: ids.reverse() };
+}
+module.exports.memoryPlan = memoryPlan;

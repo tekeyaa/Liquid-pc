@@ -48,3 +48,67 @@ pub extern "C" fn newer(
     (major, minor, patch, channel, build) >
         (old_major, old_minor, old_patch, old_channel, old_build)
 }
+
+// A renderer can serve multiple tabs. A protected tab keeps its process alive.
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Process {
+    mb: u32,
+    newest: f64,
+    protected: bool,
+    ids: Vec<u32>,
+}
+
+#[derive(Default)]
+struct Planner {
+    processes: BTreeMap<u32, Process>,
+    selected: Vec<u32>,
+}
+
+thread_local! {
+    static PLANNER: RefCell<Planner> = RefCell::new(Planner::default());
+}
+
+#[no_mangle]
+pub extern "C" fn begin_plan() {
+    PLANNER.with(|p| *p.borrow_mut() = Planner::default());
+}
+
+#[no_mangle]
+pub extern "C" fn add_tab(id: u32, pid: u32, mb: u32, last_active: f64) {
+    if pid == 0 { return; }
+    PLANNER.with(|p| {
+        let mut planner = p.borrow_mut();
+        let process = planner.processes.entry(pid).or_default();
+        process.mb = process.mb.max(mb);
+        process.protected |= !last_active.is_finite() || last_active < 0.0;
+        process.newest = process.newest.max(last_active);
+        process.ids.push(id);
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn finish_plan(limit: f64) -> f64 {
+    PLANNER.with(|p| {
+        let mut planner = p.borrow_mut();
+        let mut groups: Vec<_> = std::mem::take(&mut planner.processes).into_values().collect();
+        let total: f64 = groups.iter().fold(0.0, |sum, g| sum + f64::from(g.mb));
+        if !limit.is_finite() || limit <= 0.0 || total <= limit { return total; }
+        groups.retain(|g| !g.protected && g.mb > 0);
+        groups.sort_unstable_by(|a, b| a.newest.total_cmp(&b.newest)
+            .then_with(|| a.ids[0].cmp(&b.ids[0])));
+        let mut remaining = total;
+        for group in groups {
+            if remaining <= limit * 0.85 { break; }
+            remaining -= f64::from(group.mb);
+            planner.selected.extend(group.ids);
+        }
+        total
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn next_tab() -> u32 {
+    PLANNER.with(|p| p.borrow_mut().selected.pop().unwrap_or(0))
+}

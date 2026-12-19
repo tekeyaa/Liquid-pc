@@ -2030,7 +2030,7 @@ function registerIpc() {
   });
 
   // память
-  ipcMain.handle('mem:info', () => {
+  ipcMain.handle('mem:info', (_event, request) => {
     const byPid = new Map(app.getAppMetrics().map((m) => [m.pid, m.memory?.workingSetSize || 0]));
     let total = 0;
     for (const v of byPid.values()) total += v;
@@ -2038,7 +2038,7 @@ function registerIpc() {
       let pid = 0; try { pid = w.getOSProcessId(); } catch {}
       return { wcId: w.id, pid, mb: Math.round((byPid.get(pid) || 0) / 1024) };
     });
-    return { totalMb: Math.round(total / 1024), tabs };
+    return { totalMb: Math.round(total / 1024), tabs, plan: browserCore.memoryPlan(tabs, request) };
   });
 
   ipcMain.on('claude:send', (e, payload) => claudeStream(e.sender, payload));
