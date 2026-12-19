@@ -1267,7 +1267,11 @@ async function claudeStream(sender, { id, model, system, messages }) {
 
 
 // ---------- обновления движка ----------
+const browserCore = require('./main/browser-core');
+const rustNewer = require('./main/version');
 function newer(a, b) {
+  const result = rustNewer(a, b);
+  if (result !== undefined) return result;
   const pa = String(a).split(/[+-]/)[0].split('.').map(Number);
   const pb = String(b).split(/[+-]/)[0].split('.').map(Number);
   for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0); }
@@ -1581,8 +1585,8 @@ function registerIpc() {
     if (patch.forgetLearned) s.learned = [];
     if (patch.learnedRemove) s.learned = (s.learned || []).filter((x) => x !== patch.learnedRemove);
     if ('memSaver' in patch) s.memSaver = !!patch.memSaver;
-    if ('sleepAfter' in patch) s.sleepAfter = Number(patch.sleepAfter) || 0;
-    if ('sleepMem' in patch) s.sleepMem = Math.max(0, Number(patch.sleepMem) || 0); // МБ на все вкладки, 0 — не усыплять по памяти
+    if ('sleepAfter' in patch) s.sleepAfter = browserCore.sleepSetting(false, patch.sleepAfter);
+    if ('sleepMem' in patch) s.sleepMem = browserCore.sleepSetting(true, patch.sleepMem); // МБ на все вкладки, 0 — не усыплять по памяти
     if ('restore' in patch) s.restore = !!patch.restore;
     if ('dlAsk' in patch) s.dlAsk = !!patch.dlAsk;
     if ('superRes' in patch) s.superRes = ['off', 'mid', 'max'].includes(patch.superRes) ? patch.superRes : 'off';
@@ -1650,7 +1654,7 @@ function registerIpc() {
     ddg: (q) => `https://duckduckgo.com/ac/?type=list&q=${q}`,
     bing: (q) => `https://api.bing.com/osjson.aspx?query=${q}`,
   };
-  const sugCache = new Map();
+  const sugCache = browserCore.suggestions();
   // настройки видео для фреймов (в главную страницу их присылает окно браузера)
   // Liquid Player просит полный экран, а «жест пользователя» уже израсходовал сайт — повторяем запрос от имени
   // пользователя в том же фрейме (только для страниц во вкладках)
@@ -1676,7 +1680,9 @@ function registerIpc() {
     if (!q || e.sender.session !== ses || /^[a-z]+:\/\//i.test(q)) return [];
     const eng = SUGGEST[loadSettings().search] ? loadSettings().search : 'google';
     const key = eng + '\n' + q.toLowerCase();
-    if (sugCache.has(key)) return sugCache.get(key);
+    const cached = sugCache.get(key);
+    if (cached !== undefined) return cached;
+    const epoch = sugCache.epoch;
     await useIconSes();
     const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 2500);
     try {
@@ -1684,7 +1690,7 @@ function registerIpc() {
       if (!r.ok) return [];
       const j = JSON.parse(await r.text());
       const list = (Array.isArray(j) && Array.isArray(j[1]) ? j[1] : []).map((x) => String(Array.isArray(x) ? x[0] : x)).filter((x) => x && x.length < 200).slice(0, 8);
-      sugCache.set(key, list); if (sugCache.size > 300) sugCache.delete(sugCache.keys().next().value);
+      sugCache.set(key, list, epoch);
       return list;
     } catch { return []; } finally { clearTimeout(t); }
   });
@@ -1800,11 +1806,12 @@ function registerIpc() {
     return Array.isArray(s.tiles) ? s.tiles : null;
   });
   ipcMain.handle('data:clear', async () => {
+    sugCache.clear();
     await ses.clearStorageData();
     await ses.clearCache();
     return true;
   });
-  ipcMain.handle('cache:trim', async () => { for (const s2 of allSessions()) await s2.clearCache(); return true; });
+  ipcMain.handle('cache:trim', async () => { sugCache.clear(); for (const s2 of allSessions()) await s2.clearCache(); return true; });
 
   ipcMain.handle('vpn:connect', async (_e, key) => {
     try { return { ok: true, state: await vpnConnect(key) }; } catch (e) { return { ok: false, error: e.message }; }

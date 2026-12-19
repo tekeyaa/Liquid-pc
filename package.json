@@ -1,10 +1,11 @@
 {
   "name": "liquid-browser",
   "productName": "Liquid",
-  "version": "1.40.0-beta",
+  "version": "1.40.1-beta",
   "description": "Минималистичный браузер в стиле liquid glass с VPN и Claude",
   "main": "main.js",
   "scripts": {
+    "build:rust": "node scripts/build-rust.cjs",
     "start": "electron .",
     "get-xray": "node scripts/get-xray.js",
     "dist": "electron-builder --win dir"

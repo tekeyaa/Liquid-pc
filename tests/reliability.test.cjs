@@ -9,7 +9,7 @@ function load(names, mocks = {}, prefix = '') {
     assert.ok(match, name);
     return match[0];
   });
-  return Function(...Object.keys(mocks), [prefix, ...functions, 'return {' + names.join(',') + '}'].join('\n'))(...Object.values(mocks));
+  return Function('rustNewer', ...Object.keys(mocks), [prefix, ...functions, 'return {' + names.join(',') + '}'].join('\n'))(require('../main/version'), ...Object.values(mocks));
 }
 test('Порядок выпусков', () => {
   const { newer } = load(['newer']);
@@ -201,4 +201,38 @@ test('YouTube ограничивает скрипты фильтров толь�
   const select = url => AdBlock.prototype.scriptsFor.call(ctx, url);
   assert.deepEqual(select('https://www.youtube.com/'), [scripts[1]]);
   assert.deepEqual(select('https://notyoutube.com/'), scripts);
+});
+
+test('Rust/Wasm version ordering and JS fallback', () => {
+  const compare = require('../main/version');
+  const versions = ['1.2.0-beta', '1.2.0-beta.0', '1.2.0-beta.10', '1.2.0', '1.2.1-beta', '1.12.0', '2.0.0'];
+  for (const [i,a] of versions.entries()) for (const [j,b] of versions.entries())
+    assert.equal(compare(a, b), i > j);
+  assert.equal(compare('1.2.0+build', '1.2.0'), false);
+  assert.equal(compare('1.2.0-rc.1', '1.2.0'), undefined);
+  assert.equal(load(['newer']).newer('1.2.0-rc.2', '1.2.0-rc.1'), true);
+});
+
+test('Rust browser settings and suggestion cache match fallback', () => {
+  const { core, sleepSetting, suggestions } = require('../main/browser-core');
+  assert.ok(core);
+  for (const n of [0, 5, 10, 20, 60]) assert.equal(sleepSetting(false, String(n)), n);
+  for (const n of [0, 1024, 1536, 2048, 3072]) assert.equal(sleepSetting(true, n), n);
+  for (const bad of [NaN, Infinity, -1, 0.5, 'x']) assert.equal(sleepSetting(true, bad), 0);
+  for (const cache of [suggestions(), suggestions(null)]) {
+    const epoch = cache.epoch;
+    for (let i = 0; i < 300; i++) cache.set(i, [i], epoch);
+    assert.deepEqual(cache.get(0), [0]);
+    cache.set(300, [], epoch);
+    assert.equal(cache.get(1), undefined);
+    assert.deepEqual(cache.get(300), []);
+    cache.set(0, [42], epoch);
+    assert.equal(cache.size, 300);
+    assert.deepEqual(cache.get(0), [42]);
+    cache.clear();
+    cache.set(400, [400], epoch);
+    assert.equal(cache.size, 0);
+    cache.set(0, [7], cache.epoch);
+    assert.deepEqual(cache.get(0), [7]);
+  }
 });
