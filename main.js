@@ -27,6 +27,13 @@ const sane = (j) => j && Array.isArray(j.dims) && Array.isArray(j.layers) && j.l
 // дорисовкой − как было»: у первого слоя — только на вход текущего кадра (строки 0..8)
 const two2 = (j) => j && j.arch === 'g2' && sane2(j) && j.layers[0].cin === 2;
 const rtxNet = (n) => {
+  if (n === 'anime4k') {
+    // Только встроенная модель: не загружаем код шейдеров из профиля.
+    const file = path.join(__dirname, 'main', 'rtx', 'Anime4K_Upscale_CNN_x2_S.glsl');
+    if (!rtxNetCache.has(file)) rtxNetCache.set(file, fs.promises.readFile(file, 'utf8')
+      .then(shader => ({ shader })).catch(err => { rtxNetCache.delete(file); throw err; }));
+    return rtxNetCache.get(file);
+  }
   if (n === 'rtx2') {
     let a = 0.5, useTwo = true; try { const st = loadSettings(); if (Number.isFinite(st.srGan)) a = st.srGan / 100; useTwo = st.srTwo !== false; } catch {}
     const dir = path.join(app.getPath('userData'), 'rtx'), gf = path.join(dir, 'liquid-rtx2-gan.json'), bf = path.join(dir, 'liquid-rtx2-gan-base.json');
@@ -310,7 +317,7 @@ function publicSettings() {
     vpnMode: s.vpnMode || 'smart', autoVpn: s.autoVpn !== false, vpnSites: (s.vpnSites || []).join('\n'), learned: s.learned || [],
     memSaver: s.memSaver !== false, sleepAfter: s.sleepAfter ?? 20, sleepMem: s.sleepMem ?? 1536, restore: s.restore !== false, adblock: s.adblock !== false,
     adAllow: s.adAllow || [], dlAsk: !!s.dlAsk, adScripts: s.adScripts !== false, adScriptsInfo: adblock ? adblock.scriptsInfo() : '',
-    superRes: ['off', 'mid', 'max'].includes(s.superRes) ? s.superRes : 'off', srHdr: !!s.srHdr, vidBar: s.vidBar !== false, lpAuto: s.lpAuto !== false, lpSmooth: s.lpSmooth !== false, srNet: ['auto', 'rtx2', 'pro', 'anime'].includes(s.srNet) ? s.srNet : 'auto', srGan: Number.isFinite(s.srGan) ? s.srGan : 50, srMaxG: s.srMaxG || 8, srPreG: [0, 2, 4].includes(s.srPreG) ? s.srPreG : 0, srContent: ['auto', 'video', 'anime'].includes(s.srContent) ? s.srContent : 'auto',
+    superRes: ['off', 'mid', 'max'].includes(s.superRes) ? s.superRes : 'off', srHdr: !!s.srHdr, vidBar: s.vidBar !== false, lpAuto: s.lpAuto !== false, lpSmooth: s.lpSmooth !== false, srNet: ['auto', 'rtx2', 'pro', 'anime', 'anime4k'].includes(s.srNet) ? s.srNet : 'auto', srGan: Number.isFinite(s.srGan) ? s.srGan : 50, srMaxG: s.srMaxG || 8, srPreG: [0, 2, 4].includes(s.srPreG) ? s.srPreG : 0, srContent: ['auto', 'video', 'anime'].includes(s.srContent) ? s.srContent : 'auto',
     srDeband: s.srDeband !== false, srTwo: s.srTwo !== false, uaMode: Identity.MODES.includes(s.uaMode) ? s.uaMode : 'chrome', rtxAutoTrain: !!s.rtxAutoTrain, rtxTrainHours: [3, 6, 12].includes(s.rtxTrainHours) ? s.rtxTrainHours : 0, rtxLearn: !!s.rtxLearn, rtxLearnGb: Number(s.rtxLearnGb) || 1, rtxLearnWatch: s.rtxLearnWatch !== false,
     antiDpi: s.antiDpi !== false, antiDpiOn: !!smart.dpi, dns: dnsMode(s),
     version: app.getVersion(), electron: process.versions.electron,
@@ -1635,7 +1642,7 @@ function registerIpc() {
     if ('vidBar' in patch) s.vidBar = !!patch.vidBar;
     if ('lpAuto' in patch) s.lpAuto = !!patch.lpAuto;
     if ('lpSmooth' in patch) s.lpSmooth = !!patch.lpSmooth;
-    if ('srNet' in patch) s.srNet = ['auto', 'rtx2', 'pro', 'anime'].includes(patch.srNet) ? patch.srNet : 'auto';
+    if ('srNet' in patch) s.srNet = ['auto', 'rtx2', 'pro', 'anime', 'anime4k'].includes(patch.srNet) ? patch.srNet : 'auto';
     if ('srGan' in patch) { s.srGan = Math.max(0, Math.min(200, Math.round(Number(patch.srGan) || 0))); }
     if ('srMaxG' in patch) s.srMaxG = [2, 3, 4, 6, 8].includes(Number(patch.srMaxG)) ? Number(patch.srMaxG) : 8;
     if ('srPreG' in patch) s.srPreG = [0, 2, 4].includes(Number(patch.srPreG)) ? Number(patch.srPreG) : 0;
@@ -1727,7 +1734,7 @@ function registerIpc() {
     } catch { return null; }
   });
   ipcMain.handle('sr:ravu', async (_e, r) => { try { return await ravu.load(String(r)); } catch (err) { console.warn('[liquid] RAVU:', err.message); return null; } });
-  ipcMain.handle('video:prefs', () => { const st = loadSettings(); return { sr: ['off', 'mid', 'max'].includes(st.superRes) ? st.superRes : 'off', srHdr: !!st.srHdr, bar: st.vidBar !== false, lpAuto: st.lpAuto !== false, lpSmooth: st.lpSmooth !== false, srNet: ['auto', 'rtx2', 'pro', 'anime'].includes(st.srNet) ? st.srNet : 'auto', gan: Number.isFinite(st.srGan) ? st.srGan : 50, maxG: st.srMaxG || 8, preG: [0, 2, 4].includes(st.srPreG) ? st.srPreG : 0, srContent: ['auto', 'video', 'anime'].includes(st.srContent) ? st.srContent : 'auto', learn: !!st.rtxLearn, deband: st.srDeband !== false, two: st.srTwo !== false }; });
+  ipcMain.handle('video:prefs', () => { const st = loadSettings(); return { sr: ['off', 'mid', 'max'].includes(st.superRes) ? st.superRes : 'off', srHdr: !!st.srHdr, bar: st.vidBar !== false, lpAuto: st.lpAuto !== false, lpSmooth: st.lpSmooth !== false, srNet: ['auto', 'rtx2', 'pro', 'anime', 'anime4k'].includes(st.srNet) ? st.srNet : 'auto', gan: Number.isFinite(st.srGan) ? st.srGan : 50, maxG: st.srMaxG || 8, preG: [0, 2, 4].includes(st.srPreG) ? st.srPreG : 0, srContent: ['auto', 'video', 'anime'].includes(st.srContent) ? st.srContent : 'auto', learn: !!st.rtxLearn, deband: st.srDeband !== false, two: st.srTwo !== false }; });
   // режим обучения: вкладка YouTube сообщает «у этого ролика есть 1080p и 4K» — в очередь
   ipcMain.on('rtx:seen', (e, m) => { if (e.sender.getType() === 'webview' && rtxLearn && rtxLearn.on() && m) rtxLearn.add(String(m.id || ''), String(m.title || ''), 'auto'); });
   ipcMain.handle('rtxlearn:status', () => (rtxLearn ? rtxLearn.status() : null));

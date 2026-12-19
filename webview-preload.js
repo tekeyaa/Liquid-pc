@@ -825,6 +825,30 @@ void main(){ HOOKED_pos = crop.xy + uv * crop.zw; fragColor = vec4(clamp(hook().
 // (как видео на YouTube): одновременно убирает следы сжатия и восстанавливает детали. Работает по яркости в сетке
 // кадра; признаки — текстуры RGBA16F по 4 канала, все выходы слоя за один проход; веса — константы в шейдере.
 // <netShaders>
+// bloc97/Anime4K, Upscale CNN x2 S (MIT, лицензия в исходном .glsl).
+// Четыре свёртки RGB → RGBA. Последние четыре значения — поправки к яркости
+// для квадрата 2×2. В Liquid уже есть соответствующий Depth-to-Space в S.hr.
+function anime4kShaders(shader) {
+  const passes = shader.split('//!DESC').slice(1);
+  if (passes.length !== 5 || !passes[4].includes('Depth-to-Space')) throw Error('Anime4K: формат модели');
+  const S = netShaders({ layers: [], dims: [1] });
+  S.layers = passes.slice(0, 4).map((pass, i) => {
+    const input = i ? 'f0' : 'src';
+    const body = pass.slice(pass.indexOf('#define')).trim()
+      .replace(/(?:MAIN|conv2d(?:_\d+)?_tf)_texOff/g, 'sampleOffset');
+    const fs = [
+      '#version 300 es', 'precision highp float; precision highp int;',
+      'uniform sampler2D ' + input + '; uniform ivec2 sz, org; out vec4 o;',
+      'vec4 sampleOffset(vec2 offset) {',
+      '  ivec2 p = ivec2(gl_FragCoord.xy) + org + ivec2(offset);',
+      '  return texelFetch(' + input + ', clamp(p, ivec2(0), sz - 1), 0);',
+      '}', body, 'void main() { o = hook(); }',
+    ].join('\n');
+    return { fs, nIn: i ? 1 : 0, nOut: 1 };
+  });
+  return S;
+}
+
 function netShaders(net) {
   const f = (x) => { const s = (+x).toPrecision(6); return /[.e]/.test(s) ? s : s + '.0'; };
   const L = net.layers, dims = net.dims;
@@ -1006,14 +1030,14 @@ const netData = (n) => SR_NET[n] || (SR_NET[n] = ipcRenderer.invoke('sr:net', n)
 // Видеокарта не успевает — ступенька вниз.
 const SR_TIER = { fsr: 0, r2: 1, r3: 2, net: 3, anime: 3, pro: 4, rtx2: 5 };
 // примерная цена способов относительно друг друга (мс на RTX 4070, 1080p → 1440p) — для оценки «влезет ли посильнее»
-const SR_COST = { rtx2: 28, pro: 14, net: 4, anime: 4, r3: 2.5, r2: 1.6, fsr: 0.8 };
+const SR_COST = { anime4k: 3, rtx2: 28, pro: 14, net: 4, anime: 4, r3: 2.5, r2: 1.6, fsr: 0.8 };
 // предел видеопамяти движка (~300 МБ — «это же браузер»): буферы двух сетей держим сразу, только если вместе влезают
 // (видео до ~720p); на 1080p RTX 2 и Pro вместе не влезают — при смене сети прежние буферы освобождаются
 const SR_VRAM = 300 * 1048576;
-const SR_NAMES = { rtx2: 'нейросеть Liquid RTX 2', pro: 'нейросеть Liquid RTX', net: 'лёгкая нейросеть (запасная для слабых видеокарт)', anime: 'нейросеть Liquid RTX · аниме', r3: 'RAVU-3', r2: 'RAVU-2', fsr: 'FSR', down: 'уменьшение', off: 'выкл' };
+const SR_NAMES = { anime4k: 'Anime4K CNN ×2 S', rtx2: 'нейросеть Liquid RTX 2', pro: 'нейросеть Liquid RTX', net: 'лёгкая нейросеть (запасная для слабых видеокарт)', anime: 'нейросеть Liquid RTX · аниме', r3: 'RAVU-3', r2: 'RAVU-2', fsr: 'FSR', down: 'уменьшение', off: 'выкл' };
 // резкость RCAS после увеличения: у нейросети своя резкость уже есть — «Чисто» почти без добавки, «Чётко» — заметнее
 const SR_SHARP_K = { net: { mid: 0.1, max: 0.4 }, anime: { mid: 0.15, max: 0.45 }, ravu: { mid: 0.4, max: 0.7 }, fsr: { mid: 0.4, max: 0.7 } };
-const SR_NET_FILE = { rtx2: 'rtx2', pro: 'pro', net: 'lite', anime: 'anime' }; // RTX 2 — своя обученная (или вшитая в обновление)
+const SR_NET_FILE = { anime4k: 'anime4k', rtx2: 'rtx2', pro: 'pro', net: 'lite', anime: 'anime' }; // RTX 2 — своя обученная (или вшитая в обновление)
 // Движок Liquid RTX: один WebGL2-контекст на своём холсте, рисует кадр видео в размер холста.
 // Им пользуются и слой поверх плеера сайта, и Liquid Player.
 class RtxEngine {
@@ -1118,10 +1142,10 @@ class RtxEngine {
     this.netReq[name] = true;
     netData(SR_NET_FILE[name]).then((d) => {
       if (this.dead) return;
-      if (!d || !d.layers) { this.nets[name] = null; return; } // нет такой сети — возьмём следующую
+      if (!d || (name === 'anime4k' ? !d.shader : !d.layers)) { this.nets[name] = null; return; } // нет такой сети — возьмём следующую
       if (d.arch === 'g2') { this.nets[name] = this.loadNet2(name, d); return; }
-      const S = netShaders(d);
-      this.nets[name] = { name, F: d.dims[1], L: d.layers.length, layers: S.layers.map((l) => ({ ...this.prog(l.fs, SR_VS3), nIn: l.nIn, nOut: l.nOut })),
+      const S = name === 'anime4k' ? anime4kShaders(d.shader) : netShaders(d);
+      this.nets[name] = { name, F: name === 'anime4k' ? 4 : d.dims[1], L: S.layers.length, layers: S.layers.map((l) => ({ ...this.prog(l.fs, SR_VS3), nIn: l.nIn, nOut: l.nOut })),
         hr: this.prog(S.hr, SR_VS3), cfl: this.prog(S.cfl, SR_VS3), compose: this.prog(S.compose, SR_VS3), ok: false };
     }).catch((e) => { this.nets[name] = null; console.warn('[liquid] нейросеть Liquid RTX не загрузилась:', e && e.message); });
   }
@@ -1221,7 +1245,8 @@ class RtxEngine {
     // ручной выбор в Liquid Player: только эта сеть (пока собирается — FSR), без автоматики ступенек
     if (this.force) {
       this.forceMissing = false;
-      if (this.force === 'fsr' || !this.fbf) return null;
+      if (this.force === 'fsr') return null;
+      if (!this.fbf) { this.forceMissing = true; return null; }
       this.loadNet(this.force);
       const N = this.nets[this.force];
       if (N && this.netReady(N)) return N;
@@ -1475,7 +1500,7 @@ class RtxEngine {
     if (!M || !M.layers) this.netFrames = 0;
     this.used = level === 'off' ? 'off' : M ? M.name : down ? 'down' : 'fsr';
     this.two = !!(M && M.two); // сеть на два кадра (второй вход — прошлый кадр)
-    const sk = SR_SHARP_K[/^(rtx2|pro|net)$/.test(this.used) ? 'net' : this.used === 'anime' ? 'anime' : /^r\d/.test(this.used) ? 'ravu' : 'fsr'];
+    const sk = SR_SHARP_K[/^(rtx2|pro|net)$/.test(this.used) ? 'net' : (this.used === 'anime' || this.used === 'anime4k') ? 'anime' : /^r\d/.test(this.used) ? 'ravu' : 'fsr'];
     this.run(this.pRcas, this.outFb || null, this.ow, this.oh, [['t', this.tMid], ['raw', this.tRaw]], (u) => {
       gl.uniform2f(u('dst'), this.ow, this.oh); gl.uniform1f(u('flip'), 0);
       gl.uniform1f(u('sharp'), down || level === 'off' ? 0 : (sk[level] ?? sk.mid) * (this.sharpMul ?? 1));
@@ -2705,7 +2730,7 @@ function lpAct(b) {
   const a = b.dataset.a, v = lp.v;
   if (b.dataset.sr) { vt.sr = b.dataset.sr; toHost({ type: 'srPref', level: vt.sr, hdr: vt.srHdr }); lp.dirty = true; lpRender(); return; }
   if (b.dataset.q) { lpSetQuality(b.dataset.q); lpMenu(false); return; }
-  if (b.dataset.net) { vt.srNet = b.dataset.net; toHost({ type: 'lpPref', net: vt.srNet }); lpApplyNet(); lpMenu('q'); lpHud(vt.srNet === 'auto' ? 'Нейросеть: авто' : 'Нейросеть: ' + (SR_NAMES[vt.srNet] || vt.srNet)); return; }
+  if (b.dataset.net) { vt.srNet = b.dataset.net; toHost({ type: 'lpPref', net: vt.srNet }); lpApplyNet(); lpMenu('q'); lpHud(vt.sr === 'off' && vt.srNet !== 'auto' ? 'Включите «Чисто» или «Чётко» для работы нейросети' : vt.srNet === 'auto' ? 'Нейросеть: авто' : 'Нейросеть: ' + (SR_NAMES[vt.srNet] || vt.srNet)); return; }
   if (b.dataset.rate) { v.playbackRate = +b.dataset.rate; vt.want.speed = +b.dataset.rate; lpMenu(false); lpRender(); return; }
   if (a === 'close') lpClose();
   else if (a === 'play') lpToggle();
@@ -2737,7 +2762,7 @@ async function lpMenu(kind) {
       const NAME = { hd2160: '2160p (4K)', hd1440: '1440p', hd1080: '1080p', hd720: '720p', large: '480p', medium: '360p', small: '240p', tiny: '144p', auto: 'Авто' };
       h += '<b>Качество YouTube</b>' + yq.list.map((x) => `<button data-q="${x}" class="${x === yq.cur ? 'on' : ''}">${NAME[x] || x}</button>`).join('');
     }
-    const NETS = [['auto', 'Авто — подбирает под видеокарту'], ['rtx2', 'Liquid RTX 2'], ['pro', 'Liquid RTX'], ['anime', 'Аниме']];
+    const NETS = [['auto', 'Авто — подбирает под видеокарту'], ['rtx2', 'Liquid RTX 2'], ['pro', 'Liquid RTX'], ['anime', 'Liquid RTX · Аниме'], ['anime4k', 'Anime4K CNN ×2 S · анимация']];
     h += '<b>Нейросеть</b>' + NETS.map(([k, t]) => `<button data-net="${k}" class="${vt.srNet === k ? 'on' : ''}">${t}</button>`).join('');
     h += `<b>Liquid Player</b><button data-a="auto" class="${vt.lpAuto ? 'on' : ''}">Открывать вместо полного экрана сайта</button>`;
     if (lp.eng) h += `<b>Видеопамять: ~${lp.eng.vram() + (lp.fg && lp.fgActive ? lp.fg.vram() : 0)} МБ</b>`;

@@ -272,6 +272,8 @@ test('Liquid Player: свой плеер на весь экран рисует �
   if (caps.fbf) {
     await win.evaluate(() => window.saveSrPref({ srNet: 'anime' }));
     await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 60_000 }).toBe('anime');
+    await win.evaluate(() => window.saveSrPref({ srNet: 'anime4k' }));
+    await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 60_000 }).toBe('anime4k');
     await win.evaluate(() => window.saveSrPref({ srNet: 'auto' }));
     await expect.poll(() => inTab(`document.querySelector('lq-player').dataset.lqUsed || ''`), { timeout: 40_000 }).toMatch(/^(rtx2|pro|net|anime)$/);
   }
