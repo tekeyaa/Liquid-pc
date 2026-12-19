@@ -103,3 +103,29 @@ test('YouTube: смена маршрута повторяет только не�
   start(target); tab.url = target; handlers['did-finish-load'](); recover();
   assert.equal(calls.length, 2);
 });
+
+test('Liquid Player: лимит 60 относится к сумме исходных и промежуточных кадров', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../webview-preload.js'), 'utf8');
+  const FrameGen = require('node:vm').runInNewContext(src.slice(src.indexOf('const FG_LIMIT ='), src.indexOf('// Следит, успевает ли видеокарта')) + '\nFrameGen');
+  for (const hz of [48, 60, 75, 120, 144, 165, 240]) {
+    let count = 0;
+    const fg = Object.assign(Object.create(FrameGen.prototype), {
+      n: 2, slots: [{}, {}], sB: 1, flS: {}, p: {}, flowOk: true, rate: 1, lagS: 0,
+      ofs: 0, e: { run() { count++; } },
+    });
+    for (let i = 0; i < hz * 10; i++) {
+      const t = i * 1000 / hz;
+      fg.sa = Math.floor(t * 0.025) / 25; fg.sb = fg.sa + 0.04;
+      fg.fresh = true;
+      fg.present(t + 2, false, t);
+      fg.present(t + 3, false, t);
+    }
+    assert.equal(count, Math.min(60, hz) * 10, hz + ' Гц');
+    const before = count;
+    fg.fresh = true;
+    fg.present(30000, false);
+    fg.fresh = true;
+    fg.present(30001, false);
+    assert.equal(count, before + 1, 'без серии кадров после долгой паузы');
+  }
+});

@@ -1242,6 +1242,7 @@ void main(){
   float conf = (1.0 - smoothstep(0.04, 0.16, df)) * (1.0 - smoothstep(0.03, 0.09, f.z));
   vec3 near = t < 0.5 ? texture(ta, x / osz).rgb : texture(tb, x / osz).rgb;
   o = vec4(mix(near, mix(ca, cb, t), conf), 1.0); }`;
+const FG_LIMIT = 60;
 class FrameGen {
   constructor(eng) {
     this.e = eng; const gl = this.gl = eng.gl;
@@ -1386,8 +1387,16 @@ class FrameGen {
   nextSlot() { return this.n ? 1 - this.sB : this.sB; }
   fbFor(fresh) { return this.slots[fresh ? this.nextSlot() : this.sB].f; }
   // показ: доля пути между A и B по часам видео (с отставанием на один кадр)
-  present(now, paused) {
+  present(now, paused, tick = now) {
     if (!this.n) return;
+    // Один вывод на интервал 1/60 с. Сохраняем фазу при 144/165 Гц,
+    // пропущенные интервалы не догоняем. Входные кадры обрабатываются независимо.
+    if (this.clockStart == null || tick < this.clockStart) {
+      this.clockStart = tick;
+      this.lastSlot = -1;
+    }
+    const slot = Math.floor((tick - this.clockStart) * FG_LIMIT / 1000 + 1e-7);
+    if (slot <= this.lastSlot) return;
     let t = 1;
     if (!paused && this.flowOk && this.sa != null && this.sb > this.sa && this.ofs != null) {
       // показ отстаёт на кадр видео и ещё на время ответа «повтор ли кадр» (обычно одно обновление экрана)
@@ -1396,6 +1405,7 @@ class FrameGen {
     }
     if (!this.flowOk) t = 1;
     if (Math.abs(t - this.lastT) < 1e-3 && !this.fresh) return;
+    this.lastSlot = slot;
     this.lastT = t; this.fresh = false;
     const gl = this.gl, A = this.slots[1 - this.sB], B = this.slots[this.sB];
     this.e.run(this.p.out, null, this.ow, this.oh, [['ta', this.flowOk ? A.t : B.t], ['tb', B.t], ['fl', this.flS.t]], (u) => {
@@ -2432,7 +2442,7 @@ function lpRender() {
   const f = lp.fg, fps = lp.fps ? Math.round(lp.fps) : 0;
   let fgt = '';
   if (vt.lpSmooth && f && !f.ok) fgt = '60 кадров: видеокарта не умеет';
-  else if (vt.lpSmooth && lp.fgActive) fgt = `${fps}${f.dbl ? ' (в 60)' : ''} → ${Math.round(lp.hz)} к/с`;
+  else if (vt.lpSmooth && lp.fgActive) fgt = `${fps}${f.dbl ? ' (в 60)' : ''} → до ${Math.round(Math.min(FG_LIMIT, lp.hz || FG_LIMIT))} к/с`;
   else if (vt.lpSmooth && fps && !lp.split) fgt = fps > 34 ? `${fps} к/с — дорисовка не нужна` : lp.hz && lp.hz < fps * 1.5 ? `${fps} к/с — экран ${Math.round(lp.hz)} Гц, дорисовка не нужна` : '';
   if (fgt) bd.textContent += ' · ' + fgt;
   if (lp.eng.force && vt.sr !== 'off') bd.textContent += lp.eng.forceMissing ? ` · ручной режим: «${SR_NAMES[lp.eng.force] || lp.eng.force}» нет — показываю FSR` : ' · ручной режим';
@@ -2441,7 +2451,7 @@ function lpRender() {
   lpRenderTime();
 }
 // кадр: рисуем, только когда у видео действительно новый кадр (VideoFrame знает его время), иначе — по времени видео.
-// С «60 кадрами» новый кадр рисуется в запас (slots), а на экран на каждом обновлении — промежуточный
+// С «60 кадрами» новый кадр рисуется в запас (slots), на экран выводим до 60 кадров в секунду
 function lpFgWanted(v, fg) {
   if (!fg || !fg.ok || !vt.lpSmooth || lp.split || !fg.ready()) return false;
   if (lp.fgForce) return true; // проверка в автотестах: без видеокарты экран обновляется реже, чем нужно для дорисовки
@@ -2449,9 +2459,9 @@ function lpFgWanted(v, fg) {
   const d = lp.hzD; if (!fps || d.length < 30) return false;
   const hz = 1000 / [...d].sort((x, y) => x - y)[d.length >> 1];
   lp.fps = fps; lp.hz = hz;
-  return fps <= (lp.fgActive ? 40 : 34) && hz >= fps * 1.5;
+  return fps <= (lp.fgActive ? 40 : 34) && Math.min(hz, FG_LIMIT) >= fps * 1.5;
 }
-function lpLoop() {
+function lpLoop(tick = performance.now()) {
   if (!lp.open) return;
   lp.raf = requestAnimationFrame(lpLoop);
   const v = lp.v, now = performance.now();
@@ -2493,7 +2503,7 @@ function lpLoop() {
     if (want !== lp.fgActive) { lp.fgActive = want; if (fg) fg.restart(); lp.dirty = true; lp.badgeDirty = true; }
     // кадр ждёт ответа — не рисуем его поверх прошлого (перерисовка подождёт до ответа)
     if (lp.dirty && !(fg && fg.pend && fg.pend.defer)) lpDraw(v, fresh);
-    if (lp.fgActive) fg.present(now, v.paused);
+    if (lp.fgActive) fg.present(now, v.paused, tick);
     if (fg && isNew && lp.frames % 10 === 0) { lp.host.dataset.lqFps = String(Math.round(fg.fps() * 10) / 10); lp.host.dataset.lqFg = lp.fgActive ? '1' : '0'; }
     if (lp.badgeDirty || (fg && lp.frames % 60 === 0 && isNew)) { lp.badgeDirty = false; lpRender(); }
     lp.eng.gpuMark();
